@@ -19,7 +19,7 @@ export type RiskSignalDetail = {
 export type RiskAnalysisResult = {
   level: RiskLevel;
   headline:
-    | "No notable risk indicators"
+    | "No elevated risk indicators"
     | "Review recommended"
     | "Risk indicators detected"
     | "Risk indicators detected — heightened review recommended";
@@ -49,13 +49,6 @@ export type RiskEvaluationInput = {
     purpose: string;
   }>;
 };
-
-const knownRepeatRecipients = new Set([
-  "acme bolivia",
-  "verified partner",
-  "repeat supplier",
-  "trusted vendor",
-]);
 
 const urgencyRegex =
   /\b(urgent|urgently|asap|immediately|right now|emergency|hurry|quick|rush|critical|instant|promptly|act fast|without delay|expires soon|time sensitive|immediate)\b/i;
@@ -97,9 +90,7 @@ export function evaluateTransactionRisk(
 
   // 1. Urgency / coercive language
   const urgencyMatches: string[] = [];
-  const textMatches = originalText.match(
-    new RegExp(urgencyRegex.source, "gi"),
-  );
+  const textMatches = originalText.match(new RegExp(urgencyRegex.source, "gi"));
   if (textMatches) {
     for (const match of textMatches) {
       if (!urgencyMatches.includes(match.toLowerCase())) {
@@ -115,7 +106,7 @@ export function evaluateTransactionRisk(
       name: "Urgency / Coercive Language",
       detected: true,
       severity: "high",
-      reason: `Urgency or time-pressure language detected in the payment request (${termList}). High-pressure requests may be intended to bypass standard verification.`,
+      reason: `Urgency or time-pressure language was detected in the payment request (${termList}). Time pressure can reduce review time, so the request should be checked independently.`,
     });
     reasons.push(
       `Urgency language identified (${termList}). Time-sensitive framing warrants independent validation.`,
@@ -132,6 +123,8 @@ export function evaluateTransactionRisk(
 
   // 2. Amount mismatch against reviewed intent or rail amount
   let hasAmountMismatch = false;
+  let amountChangeType: "reviewed_parser_change" | "rail_mismatch" | null =
+    null;
   let mismatchDescription = "";
 
   if (
@@ -141,7 +134,8 @@ export function evaluateTransactionRisk(
     numParsedAmount !== numReviewedAmount
   ) {
     hasAmountMismatch = true;
-    mismatchDescription = `Parsed intent specified ${formatCurrency(numParsedAmount)}, but reviewed amount is ${formatCurrency(numReviewedAmount)}.`;
+    amountChangeType = "reviewed_parser_change";
+    mismatchDescription = `The reviewed amount changed from the parser's initial extraction (${formatCurrency(numParsedAmount)} to ${formatCurrency(numReviewedAmount)}).`;
   } else if (
     numRailAmount !== undefined &&
     Number.isFinite(numRailAmount) &&
@@ -149,6 +143,7 @@ export function evaluateTransactionRisk(
     numRailAmount !== numReviewedAmount
   ) {
     hasAmountMismatch = true;
+    amountChangeType = "rail_mismatch";
     mismatchDescription = `Reviewed intent specifies ${formatCurrency(numReviewedAmount)}, but rail input amount is ${formatCurrency(numRailAmount)}.`;
   }
 
@@ -157,11 +152,11 @@ export function evaluateTransactionRisk(
       category: "amount_mismatch",
       name: "Amount Consistency",
       detected: true,
-      severity: "high",
-      reason: `Amount mismatch detected: ${mismatchDescription}`,
+      severity: amountChangeType === "rail_mismatch" ? "high" : "moderate",
+      reason: `Amount consistency check: ${mismatchDescription}`,
     });
-    reasons.push(`Amount mismatch: ${mismatchDescription}`);
-    score += 2;
+    reasons.push(`Amount review needed: ${mismatchDescription}`);
+    score += amountChangeType === "rail_mismatch" ? 2 : 1;
   } else {
     signals.push({
       category: "amount_mismatch",
@@ -178,10 +173,10 @@ export function evaluateTransactionRisk(
       name: "Corridor Volume",
       detected: true,
       severity: "high",
-      reason: `Transfer amount (${formatCurrency(numReviewedAmount)}) is unusually large relative to standard demo corridor parameters (₦100,000–₦500,000).`,
+      reason: `Transfer amount (${formatCurrency(numReviewedAmount)}) exceeds the local demo's heightened-review threshold of ₦5,000,000.`,
     });
     reasons.push(
-      `High-value corridor transfer (${formatCurrency(numReviewedAmount)}) approaches demonstration limits.`,
+      `The amount (${formatCurrency(numReviewedAmount)}) triggers the local demo's heightened-review rule.`,
     );
     score += 2;
   } else if (
@@ -193,10 +188,10 @@ export function evaluateTransactionRisk(
       name: "Corridor Volume",
       detected: true,
       severity: "moderate",
-      reason: `Transfer amount (${formatCurrency(numReviewedAmount)}) is substantially above typical commercial sample transactions.`,
+      reason: `Transfer amount (${formatCurrency(numReviewedAmount)}) exceeds the local demo's review threshold of ₦2,000,000.`,
     });
     reasons.push(
-      `Elevated transfer amount (${formatCurrency(numReviewedAmount)}) requires verification of invoice terms.`,
+      `The amount (${formatCurrency(numReviewedAmount)}) triggers the local demo's additional-review rule.`,
     );
     score += 1;
   } else {
@@ -210,11 +205,9 @@ export function evaluateTransactionRisk(
 
   // 4. First-time recipient
   const cleanRecipient = recipient.trim().toLowerCase();
-  const isRepeat =
-    knownRepeatRecipients.has(cleanRecipient) ||
-    priorPayments.some(
-      (p) => p.recipient.trim().toLowerCase() === cleanRecipient,
-    );
+  const isRepeat = priorPayments.some(
+    (p) => p.recipient.trim().toLowerCase() === cleanRecipient,
+  );
 
   if (cleanRecipient && !isRepeat) {
     signals.push({
@@ -222,10 +215,10 @@ export function evaluateTransactionRisk(
       name: "Recipient History",
       detected: true,
       severity: "info",
-      reason: `First-time recipient: No prior transfer history recorded for '${recipient}'.`,
+      reason: `No prior completed payment history was supplied for '${recipient}' in this demo session.`,
     });
     reasons.push(
-      `First-time recipient: '${recipient}' has no prior completed payment history in this environment.`,
+      `Recipient history was not supplied for '${recipient}', so the recipient details should be reviewed.`,
     );
     score += 1;
   } else {
@@ -273,30 +266,42 @@ export function evaluateTransactionRisk(
   let headline: RiskAnalysisResult["headline"];
   let reviewAction: string;
 
-  if (score === 0 || (score === 1 && cleanRecipient && !isRepeat && numReviewedAmount < 2000000 && !hasAmountMismatch && urgencyMatches.length === 0)) {
+  if (
+    score === 0 ||
+    (score === 1 &&
+      cleanRecipient &&
+      !isRepeat &&
+      numReviewedAmount < 2000000 &&
+      !hasAmountMismatch &&
+      urgencyMatches.length === 0)
+  ) {
     level = "Low";
-    headline = "No notable risk indicators";
+    headline = "No elevated risk indicators";
     reviewAction =
       "Review recipient destination and settlement parameters before initiating the transfer.";
     reasons.unshift(
       "Transfer amount is within normal corridor demonstration parameters.",
       "No high-pressure or coercive phrasing identified in the request.",
     );
-  } else if (score <= 2 && urgencyMatches.length === 0 && !hasAmountMismatch) {
+  } else if (
+    score <= 2 &&
+    urgencyMatches.length === 0 &&
+    amountChangeType !== "rail_mismatch"
+  ) {
     level = "Moderate";
     headline = "Review recommended";
     reviewAction =
-      "Confirm recipient identity and ensure invoice details match your purchase order.";
+      "Review the listed signals and confirm recipient and invoice details before proceeding.";
   } else if (score < 4) {
     level = "High";
     headline = "Risk indicators detected";
     reviewAction =
-      "Pause and independently verify the payment request, recipient identity, and amount through a separate communication channel.";
+      "Pause and independently verify the listed payment details through a separate communication channel before proceeding.";
   } else {
     level = "Extreme";
     headline = "Risk indicators detected — heightened review recommended";
     reviewAction =
-      "Do not proceed until all inconsistencies, urgency claims, and beneficiary credentials have been independently validated via out-of-band contact.";
+      "Pause the demo and independently review each listed signal before proceeding.";
   }
 
   // Structured summary for checks list
@@ -307,11 +312,14 @@ export function evaluateTransactionRisk(
         : "Standard commercial context (no urgency)",
     recipientSignals:
       cleanRecipient && !isRepeat
-        ? "First-time counterparty (no prior history)"
-        : "Recognized repeat counterparty",
-    amountConsistency: hasAmountMismatch
-      ? "Amount mismatch identified"
-      : "Amount matches reviewed intent",
+        ? "No prior history supplied for this recipient"
+        : "Prior recipient history supplied",
+    amountConsistency:
+      amountChangeType === "reviewed_parser_change"
+        ? "Reviewed amount differs from initial extraction"
+        : amountChangeType === "rail_mismatch"
+          ? "Rail amount differs from reviewed intent"
+          : "Amount matches reviewed intent",
     routeExposure:
       numReviewedAmount >= 5000000
         ? `High-value transfer (${formatCurrency(numReviewedAmount)})`

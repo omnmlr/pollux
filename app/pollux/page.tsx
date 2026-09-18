@@ -137,7 +137,9 @@ export default function PolluxPage() {
     "Type or speak a payment request. Pollux will extract only what it can identify locally, then ask you to review it.",
   );
   const [intentReview, setIntentReview] = useState<PaymentIntent | null>(null);
-  const [intentConfirmed, setIntentConfirmed] = useState(false);
+  const [confirmedIntent, setConfirmedIntent] = useState<PaymentIntent | null>(
+    null,
+  );
   const [initialParsedAmount, setInitialParsedAmount] = useState("");
   const [speechState, setSpeechState] = useState<SpeechInputState>("idle");
   const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
@@ -172,6 +174,8 @@ export default function PolluxPage() {
   const [busy, setBusy] = useState(false);
   const [walletError, setWalletError] = useState("");
   const [railError, setRailError] = useState("");
+  const intentConfirmed = confirmedIntent !== null;
+  const journeyLocked = railTransfer !== null;
   const ngn = Number(amount);
   const valid =
     /^\d+(\.\d{1,2})?$/.test(amount) && ngn >= 1000 && ngn <= 10000000;
@@ -241,28 +245,40 @@ export default function PolluxPage() {
     intentReview.purpose.trim(),
   );
 
-  const translationResult: PaymentTranslationResult | null =
-    intentConfirmed && intentReview
-      ? translatePaymentContext(
-          intentReview.originalText,
-          intentReview.purpose,
-          intentReview.destinationCountry,
-        )
-      : null;
+  const translationResult: PaymentTranslationResult | null = confirmedIntent
+    ? translatePaymentContext(
+        confirmedIntent.originalText,
+        confirmedIntent.purpose,
+        confirmedIntent.destinationCountry,
+      )
+    : null;
 
-  const riskResult: RiskAnalysisResult | null =
-    intentConfirmed && intentReview
-      ? evaluateTransactionRisk({
-          originalText: intentReview.originalText,
-          reviewedAmount: intentReview.amount,
-          sourceCurrency: intentReview.sourceCurrency,
-          recipient: intentReview.recipient,
-          destinationCountry: intentReview.destinationCountry,
-          purpose: intentReview.purpose,
-          railAmount: amount,
-          initialParsedAmount: initialParsedAmount,
-        })
-      : null;
+  const riskResult: RiskAnalysisResult | null = confirmedIntent
+    ? evaluateTransactionRisk({
+        originalText: confirmedIntent.originalText,
+        reviewedAmount: confirmedIntent.amount,
+        sourceCurrency: confirmedIntent.sourceCurrency,
+        recipient: confirmedIntent.recipient,
+        destinationCountry: confirmedIntent.destinationCountry,
+        purpose: confirmedIntent.purpose,
+        railAmount: amount,
+        initialParsedAmount: initialParsedAmount,
+      })
+    : null;
+  const availableRouteMatchesIntent = Boolean(
+    confirmedIntent &&
+    confirmedIntent.sourceCurrency.trim().toUpperCase() === "NGN" &&
+    confirmedIntent.destinationCountry.trim().toLowerCase() === "bolivia",
+  );
+  const confirmedAmountMatchesRail = Boolean(
+    confirmedIntent && Number(confirmedIntent.amount) === ngn,
+  );
+  const journeyPrepared = Boolean(
+    confirmedIntent &&
+    translationResult &&
+    riskResult &&
+    availableRouteMatchesIntent,
+  );
 
   function getRiskBadgeClass(level?: RiskLevel) {
     switch (level) {
@@ -346,9 +362,17 @@ export default function PolluxPage() {
   ];
 
   function startTransfer() {
-    if (!valid) return;
+    if (!valid || !journeyPrepared || !confirmedAmountMatchesRail) {
+      setRailError(
+        "Confirm a complete NGN-to-Bolivia payment plan and keep the rail amount aligned with it before starting the Nigerian rail.",
+      );
+      return;
+    }
 
     try {
+      speechRecognitionRef.current?.stop();
+      speechRecognitionRef.current = null;
+      setSpeechState("idle");
       const adapter = NigerianBankTransferAdapter.create(ngn);
       adapterRef.current = adapter;
       setRailTransfer(adapter.getSnapshot());
@@ -420,16 +444,20 @@ export default function PolluxPage() {
   }
 
   function updatePaymentIntent(value: string) {
+    if (adapterRef.current) return;
     setPaymentIntent(value);
     setIntentReview(null);
-    setIntentConfirmed(false);
+    setConfirmedIntent(null);
     setInitialParsedAmount("");
+    setRailError("");
   }
 
   function planPayment() {
+    if (adapterRef.current) return;
+
     if (!paymentIntent.trim()) {
       setIntentReview(null);
-      setIntentConfirmed(false);
+      setConfirmedIntent(null);
       setInitialParsedAmount("");
       setPlannerMessage(
         "Describe a payment first. Typed input remains available even when voice input is unsupported.",
@@ -440,7 +468,7 @@ export default function PolluxPage() {
     const parsed = parsePaymentIntent(paymentIntent);
     setIntentReview(parsed);
     setInitialParsedAmount(parsed.amount);
-    setIntentConfirmed(false);
+    setConfirmedIntent(null);
     setPlannerMessage(
       "Review every field below. Missing values are left blank and must be confirmed before the plan can be used.",
     );
@@ -450,14 +478,31 @@ export default function PolluxPage() {
     field: Exclude<keyof PaymentIntent, "originalText">,
     value: string,
   ) {
+    if (adapterRef.current) return;
     setIntentReview((current) =>
       current ? { ...current, [field]: value } : current,
     );
-    setIntentConfirmed(false);
+    setConfirmedIntent(null);
+    setRailError("");
+  }
+
+  function updateRailAmount(value: string) {
+    if (adapterRef.current) return;
+    setAmount(value);
+    setRailError("");
+    if (intentReview) {
+      setIntentReview((current) =>
+        current ? { ...current, amount: value } : current,
+      );
+      setConfirmedIntent(null);
+      setPlannerMessage(
+        "The NGN amount changed. Review and confirm the updated intent before starting the rail.",
+      );
+    }
   }
 
   function applyIntentPlan() {
-    if (!intentReview || !intentComplete) return;
+    if (adapterRef.current || !intentReview || !intentComplete) return;
 
     const parsedAmount = Number(intentReview.amount);
     const canPrefillNgn =
@@ -476,10 +521,13 @@ export default function PolluxPage() {
         "Plan confirmed. Payment context translation and explainable risk analysis are available below. The amount was not applied because the current working rail accepts NGN amounts from ₦1,000 to ₦10,000,000. No payment action has started.",
       );
     }
-    setIntentConfirmed(true);
+    setConfirmedIntent({ ...intentReview });
+    setRailError("");
   }
 
   function toggleSpeechInput() {
+    if (adapterRef.current) return;
+
     if (speechState === "listening") {
       speechRecognitionRef.current?.stop();
       speechRecognitionRef.current = null;
@@ -674,7 +722,7 @@ export default function PolluxPage() {
             onClick={() =>
               setPlannerMessage(
                 translationResult?.isTranslated
-                  ? `Active corridor: ${intentReview?.destinationCountry} (Spanish context: “${translationResult.translatedPurpose}”). Settlement data remains in its original form.`
+                  ? `Active corridor: ${confirmedIntent?.destinationCountry} (Spanish context: “${translationResult.translatedPurpose}”). Settlement data remains in its original form.`
                   : "Language translation provides deterministic Spanish context for Bolivia and Latin American corridors while strictly isolating settlement data.",
               )
             }
@@ -703,8 +751,8 @@ export default function PolluxPage() {
           </h1>
           <p>
             Describe what needs to happen. Pollux is designed to understand the
-            intent, check the payment, recommend a route, and coordinate the
-            complexity underneath.
+            intent, check the payment, show the available route, and coordinate
+            the complexity underneath.
           </p>
           <div className={styles.heroSignals} aria-label="Pollux product focus">
             <span>Intent-aware</span>
@@ -727,6 +775,7 @@ export default function PolluxPage() {
             placeholder="Pay my supplier in Bolivia ₦150,000 for the second shipment."
             rows={4}
             aria-describedby="planner-status"
+            disabled={journeyLocked}
           />
           <div className={styles.composerControls}>
             <button
@@ -739,7 +788,7 @@ export default function PolluxPage() {
               }
               aria-pressed={displayedSpeechState === "listening"}
               title="Populate the composer with browser speech recognition"
-              disabled={displayedSpeechState === "unsupported"}
+              disabled={displayedSpeechState === "unsupported" || journeyLocked}
               onClick={toggleSpeechInput}
             >
               <svg
@@ -768,6 +817,7 @@ export default function PolluxPage() {
               type="button"
               className={styles.composerAction}
               onClick={planPayment}
+              disabled={journeyLocked}
             >
               Plan payment
               <span aria-hidden="true">↗</span>
@@ -800,6 +850,7 @@ export default function PolluxPage() {
                 className={styles.input}
                 inputMode="decimal"
                 value={intentReview.amount}
+                disabled={journeyLocked}
                 onChange={(event) =>
                   updateIntentField("amount", event.target.value)
                 }
@@ -816,6 +867,7 @@ export default function PolluxPage() {
                 id="intent-currency"
                 className={styles.input}
                 value={intentReview.sourceCurrency}
+                disabled={journeyLocked}
                 onChange={(event) =>
                   updateIntentField(
                     "sourceCurrency",
@@ -835,6 +887,7 @@ export default function PolluxPage() {
                 id="intent-recipient"
                 className={styles.input}
                 value={intentReview.recipient}
+                disabled={journeyLocked}
                 onChange={(event) =>
                   updateIntentField("recipient", event.target.value)
                 }
@@ -851,6 +904,7 @@ export default function PolluxPage() {
                 id="intent-country"
                 className={styles.input}
                 value={intentReview.destinationCountry}
+                disabled={journeyLocked}
                 onChange={(event) =>
                   updateIntentField("destinationCountry", event.target.value)
                 }
@@ -867,6 +921,7 @@ export default function PolluxPage() {
                 id="intent-purpose"
                 className={styles.input}
                 value={intentReview.purpose}
+                disabled={journeyLocked}
                 onChange={(event) =>
                   updateIntentField("purpose", event.target.value)
                 }
@@ -879,7 +934,7 @@ export default function PolluxPage() {
               <button
                 type="submit"
                 className={styles.primary}
-                disabled={!intentComplete || intentConfirmed}
+                disabled={!intentComplete || intentConfirmed || journeyLocked}
               >
                 {intentConfirmed ? "Plan applied" : "Use this plan"}
               </button>
@@ -887,7 +942,7 @@ export default function PolluxPage() {
                 This action can only prefill the existing NGN amount. It cannot
                 create a rail transfer or submit settlement.
               </p>
-              {intentConfirmed && translationResult && riskResult && (
+              {confirmedIntent && translationResult && riskResult && (
                 <div
                   className={styles.intelligenceCard}
                   aria-label="Pollux payment intelligence"
@@ -899,11 +954,14 @@ export default function PolluxPage() {
                       </strong>
                       <span className={styles.previewTag}>
                         {translationResult.isTranslated
-                          ? `Spanish (${intentReview.destinationCountry || "Bolivia"})`
+                          ? `Spanish (${confirmedIntent.destinationCountry || "Bolivia"})`
                           : "Original preserved"}
                       </span>
                     </div>
-                    <dl className={styles.details} style={{ margin: "4px 0 0" }}>
+                    <dl
+                      className={styles.details}
+                      style={{ margin: "4px 0 0" }}
+                    >
                       <div className={styles.intelligenceDataRow}>
                         <dt>Original request text</dt>
                         <dd>“{translationResult.originalText}”</dd>
@@ -911,7 +969,8 @@ export default function PolluxPage() {
                       <div className={styles.intelligenceDataRow}>
                         <dt>Payment purpose (Original)</dt>
                         <dd>
-                          {translationResult.originalPurpose || "None specified"}
+                          {translationResult.originalPurpose ||
+                            "None specified"}
                         </dd>
                       </div>
                       <div className={styles.intelligenceDataRow}>
@@ -932,10 +991,14 @@ export default function PolluxPage() {
                       </div>
                       <div className={styles.intelligenceDataRow}>
                         <dt>Corridor destination</dt>
-                        <dd>{intentReview.destinationCountry || "Unspecified"}</dd>
+                        <dd>
+                          {confirmedIntent.destinationCountry || "Unspecified"}
+                        </dd>
                       </div>
                     </dl>
-                    <p style={{ margin: 0, fontSize: "10px", color: "#92899f" }}>
+                    <p
+                      style={{ margin: 0, fontSize: "10px", color: "#92899f" }}
+                    >
                       {translationResult.explanation}
                     </p>
                     <p className={styles.notice} style={{ margin: 0 }}>
@@ -962,7 +1025,9 @@ export default function PolluxPage() {
                         <li key={idx}>{reason}</li>
                       ))}
                     </ul>
-                    <p style={{ margin: 0, fontSize: "10px", color: "#92899f" }}>
+                    <p
+                      style={{ margin: 0, fontSize: "10px", color: "#92899f" }}
+                    >
                       Pollux risk analysis runs locally. It never accuses
                       recipients, claims fraud, or invents fake confidence
                       percentages.
@@ -1018,10 +1083,16 @@ export default function PolluxPage() {
         <article className={styles.capabilityCard}>
           <span className={styles.capabilityIcon}>03</span>
           <div>
-            <h2>Recommend a route</h2>
-            <p>Future comparison of available rails, cost, speed, and reach.</p>
+            <h2>Show the available route</h2>
+            <p>
+              {journeyPrepared
+                ? "Available corridor · Nigerian bank-transfer demo rail to Bolivia via real Pollar/Stellar Testnet settlement."
+                : "The current demo has one integrated corridor: NGN bank transfer to Bolivia via Pollar/Stellar Testnet."}
+            </p>
           </div>
-          <span className={styles.previewTag}>Preview</span>
+          <span className={styles.previewTag}>
+            {journeyPrepared ? "Available" : "Awaiting plan"}
+          </span>
         </article>
         <article className={styles.capabilityCard}>
           <span className={styles.capabilityIcon}>04</span>
@@ -1042,16 +1113,18 @@ export default function PolluxPage() {
       <section className={styles.routePanel} aria-labelledby="route-title">
         <div className={styles.sectionHeading}>
           <div>
-            <span className={styles.eyebrow}>ROUTE PREVIEW</span>
-            <h2 id="route-title">One request. The right path underneath.</h2>
+            <span className={styles.eyebrow}>AVAILABLE ROUTE</span>
+            <h2 id="route-title">One integrated corridor, clearly labeled.</h2>
           </div>
-          <span className={styles.previewTag}>Illustrative</span>
+          <span className={styles.previewTag}>
+            {journeyPrepared ? "Ready after review" : "Locked"}
+          </span>
         </div>
         <div className={styles.routeFlow}>
           <div className={styles.routeNode}>
             <span>01</span>
             <strong>Local rail</strong>
-            <small>Nigeria bank transfer · simulated</small>
+            <small>Nigeria bank transfer · simulated/manual</small>
           </div>
           <span className={styles.routeArrow} aria-hidden="true">
             →
@@ -1059,7 +1132,7 @@ export default function PolluxPage() {
           <div className={`${styles.routeNode} ${styles.polluxNode}`}>
             <span>02 · ORCHESTRATION</span>
             <strong>Pollux</strong>
-            <small>Intent · policy · route intelligence</small>
+            <small>Confirmed intent · local checks · orchestration</small>
           </div>
           <span className={styles.routeArrow} aria-hidden="true">
             →
@@ -1067,7 +1140,7 @@ export default function PolluxPage() {
           <div className={styles.routeNode}>
             <span>03</span>
             <strong>Pollar</strong>
-            <small>Settlement infrastructure</small>
+            <small>Real settlement infrastructure · Testnet</small>
           </div>
           <span className={styles.routeArrow} aria-hidden="true">
             →
@@ -1086,6 +1159,20 @@ export default function PolluxPage() {
             <small>Bolivia BOB · mocked preview</small>
           </div>
         </div>
+        <p className={styles.notice} role="status">
+          <strong>
+            {journeyPrepared
+              ? "Route available for the confirmed plan"
+              : confirmedIntent
+                ? "No integrated route matches the confirmed plan"
+                : "Route locked until intent review is confirmed"}
+          </strong>
+          {journeyPrepared
+            ? " This is the only currently integrated Pollux demo route; no cost, speed, or best-route comparison is claimed."
+            : confirmedIntent
+              ? " The working corridor requires NGN as the source currency and Bolivia as the destination. Edit and re-confirm the intent to continue."
+              : " Confirm the reviewed intent first. Translation and risk checks then run from that confirmed snapshot before rail execution becomes available."}
+        </p>
       </section>
 
       <div className={styles.intelligenceGrid}>
@@ -1218,8 +1305,9 @@ export default function PolluxPage() {
           <span className={styles.eyebrow}>WORKING RAIL · M3</span>
           <h2>Nigerian bank-transfer sandbox</h2>
           <p>
-            The intelligence layer above is a product preview. The adapter flow
-            below is the current typed, in-memory implementation.
+            A confirmed intent, local translation, risk checks, and the single
+            available route must be ready before this in-memory adapter can
+            start.
           </p>
         </div>
         <span className={styles.simulationBadge}>Simulated / manual</span>
@@ -1267,10 +1355,23 @@ export default function PolluxPage() {
                 }}
               >
                 <p>
-                  Start the working Nigerian bank-transfer adapter with a
-                  structured amount. The destination estimate remains
+                  Start the working Nigerian bank-transfer adapter only after
+                  the reviewed intent and local checks establish the available
+                  NGN-to-Bolivia route. The destination estimate remains
                   illustrative.
                 </p>
+                <div className={styles.notice} role="status">
+                  <strong>
+                    {journeyPrepared
+                      ? "Confirmed plan ready for rail execution"
+                      : "Rail execution locked"}
+                  </strong>
+                  <p>
+                    {journeyPrepared
+                      ? `${confirmedIntent?.recipient} · ${confirmedIntent?.purpose} · ${confirmedIntent?.destinationCountry}. Starting the rail still requires the button below.`
+                      : "Enter a request above, review every parsed field, and choose Use this plan. Pollux will then run local translation and risk checks before making this route available."}
+                  </p>
+                </div>
                 <label className={styles.label} htmlFor="ngn">
                   You send · NGN
                 </label>
@@ -1279,18 +1380,24 @@ export default function PolluxPage() {
                   className={styles.input}
                   inputMode="decimal"
                   value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
+                  onChange={(e) => updateRailAmount(e.target.value)}
                   aria-describedby="amount-help"
                 />
                 <small id="amount-help">
-                  Enter ₦1,000–₦10,000,000, with up to two decimal places.
+                  Enter ₦1,000–₦10,000,000, with up to two decimal places. Any
+                  change must be reviewed and confirmed again above.
                 </small>
                 <div className={styles.quote}>
                   <span>Recipient gets · estimate</span>
                   <strong>{money(bob, "BOB")}</strong>
                   <small>Via {usdc.toFixed(2)} USDC · demo fees: 0</small>
                 </div>
-                <button className={styles.primary} disabled={!valid}>
+                <button
+                  className={styles.primary}
+                  disabled={
+                    !valid || !journeyPrepared || !confirmedAmountMatchesRail
+                  }
+                >
                   Continue to demo deposit →
                 </button>
               </form>
