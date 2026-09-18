@@ -9,6 +9,7 @@ import {
   type NigerianBankTransferSnapshot,
   type NigerianBankTransferState,
 } from "./rails/nigerian-bank-transfer";
+import { parsePaymentIntent, type PaymentIntent } from "./payment-intent";
 import styles from "./pollux.module.css";
 
 const steps = [
@@ -39,6 +40,50 @@ type ProgressStatus = "pending" | "active" | "complete" | "blocked";
 type StellarSettlementState =
   "not_started" | "ready" | "pending" | "success" | "error";
 type BoliviaHandoffPreview = "not_started" | "ready" | "complete";
+type SpeechInputState =
+  | "idle"
+  | "listening"
+  | "captured"
+  | "permission_error"
+  | "recognition_error"
+  | "unsupported";
+
+const speechStateLabels: Record<SpeechInputState, string> = {
+  idle: "Idle",
+  listening: "Listening",
+  captured: "Speech captured",
+  permission_error: "Microphone permission or audio error",
+  recognition_error: "Speech recognition error",
+  unsupported: "Unsupported browser — use typed input",
+};
+
+type SpeechRecognitionEventLike = {
+  results: ArrayLike<ArrayLike<{ transcript: string }>>;
+};
+
+type SpeechRecognitionErrorLike = {
+  error: string;
+};
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  }
+}
 
 const money = (amount: number, currency: string) =>
   new Intl.NumberFormat("en", { style: "currency", currency }).format(amount);
@@ -58,6 +103,14 @@ function subscribeToNetworkChange(onChange: () => void) {
   return () => window.removeEventListener("storage", onChange);
 }
 
+function browserSupportsSpeechRecognition() {
+  return Boolean(window.SpeechRecognition ?? window.webkitSpeechRecognition);
+}
+
+function subscribeToSpeechSupport() {
+  return () => {};
+}
+
 export default function PolluxPage() {
   const {
     isAuthenticated,
@@ -72,8 +125,20 @@ export default function PolluxPage() {
   const withApiKey = useApiKeyHref();
   const [paymentIntent, setPaymentIntent] = useState("");
   const [plannerMessage, setPlannerMessage] = useState(
-    "Intent planning, translation, voice, routing, and risk analysis are product previews in this milestone.",
+    "Type or speak a payment request. Pollux will extract only what it can identify locally, then ask you to review it.",
   );
+  const [intentReview, setIntentReview] = useState<PaymentIntent | null>(null);
+  const [intentConfirmed, setIntentConfirmed] = useState(false);
+  const [speechState, setSpeechState] = useState<SpeechInputState>("idle");
+  const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const speechSupported = useSyncExternalStore(
+    subscribeToSpeechSupport,
+    browserSupportsSpeechRecognition,
+    () => true,
+  );
+  const displayedSpeechState: SpeechInputState = speechSupported
+    ? speechState
+    : "unsupported";
   const [amount, setAmount] = useState("150000");
   const adapterRef = useRef<NigerianBankTransferAdapter | null>(null);
   const [railTransfer, setRailTransfer] =
@@ -148,6 +213,23 @@ export default function PolluxPage() {
       refreshWalletBalance().catch(() => {});
     }
   }, [isAuthenticated, walletBalance.step, refreshWalletBalance]);
+
+  useEffect(
+    () => () => {
+      speechRecognitionRef.current?.stop();
+      speechRecognitionRef.current = null;
+    },
+    [],
+  );
+
+  const intentComplete = Boolean(
+    intentReview &&
+    Number(intentReview.amount) > 0 &&
+    intentReview.sourceCurrency.trim() &&
+    intentReview.recipient.trim() &&
+    intentReview.destinationCountry.trim() &&
+    intentReview.purpose.trim(),
+  );
 
   const railState = railTransfer?.state;
   const screen: Screen = !railTransfer
@@ -289,12 +371,135 @@ export default function PolluxPage() {
     setRailError("");
   }
 
-  function previewPaymentPlan() {
+  function updatePaymentIntent(value: string) {
+    setPaymentIntent(value);
+    setIntentReview(null);
+    setIntentConfirmed(false);
+  }
+
+  function planPayment() {
+    if (!paymentIntent.trim()) {
+      setIntentReview(null);
+      setIntentConfirmed(false);
+      setPlannerMessage(
+        "Describe a payment first. Typed input remains available even when voice input is unsupported.",
+      );
+      return;
+    }
+
+    setIntentReview(parsePaymentIntent(paymentIntent));
+    setIntentConfirmed(false);
     setPlannerMessage(
-      paymentIntent.trim()
-        ? "Planner preview only — your description has not been parsed or submitted. Continue with the structured Nigerian rail demo below."
-        : "Describe a payment to preview the future planning experience. No intent parser is connected yet.",
+      "Review every field below. Missing values are left blank and must be confirmed before the plan can be used.",
     );
+  }
+
+  function updateIntentField(
+    field: Exclude<keyof PaymentIntent, "originalText">,
+    value: string,
+  ) {
+    setIntentReview((current) =>
+      current ? { ...current, [field]: value } : current,
+    );
+    setIntentConfirmed(false);
+  }
+
+  function applyIntentPlan() {
+    if (!intentReview || !intentComplete) return;
+
+    const parsedAmount = Number(intentReview.amount);
+    const canPrefillNgn =
+      intentReview.sourceCurrency.trim().toUpperCase() === "NGN" &&
+      Number.isFinite(parsedAmount) &&
+      parsedAmount >= 1000 &&
+      parsedAmount <= 10000000;
+
+    if (canPrefillNgn) {
+      setAmount(String(parsedAmount));
+      setPlannerMessage(
+        "Plan confirmed. The reviewed NGN amount now prefills the existing payment flow; no rail or settlement action has started.",
+      );
+    } else {
+      setPlannerMessage(
+        "Plan confirmed, but its amount was not applied because the current working rail accepts NGN amounts from ₦1,000 to ₦10,000,000. No payment action has started.",
+      );
+    }
+    setIntentConfirmed(true);
+  }
+
+  function toggleSpeechInput() {
+    if (speechState === "listening") {
+      speechRecognitionRef.current?.stop();
+      speechRecognitionRef.current = null;
+      setSpeechState("idle");
+      setPlannerMessage(
+        "Listening stopped. You can keep editing the request as typed text.",
+      );
+      return;
+    }
+
+    if (!speechSupported) {
+      setSpeechState("unsupported");
+      setPlannerMessage(
+        "Voice input is not supported in this browser. Type the request instead.",
+      );
+      return;
+    }
+
+    const SpeechRecognitionApi =
+      window.SpeechRecognition ?? window.webkitSpeechRecognition;
+    if (!SpeechRecognitionApi) return;
+
+    const recognition = new SpeechRecognitionApi();
+    recognition.lang = "en-NG";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .map((result) => result[0]?.transcript ?? "")
+        .join(" ")
+        .trim();
+      if (transcript) {
+        updatePaymentIntent(transcript);
+        setSpeechState("captured");
+        setPlannerMessage(
+          "Speech captured in the composer. Review the text, then choose Plan payment; nothing has been submitted.",
+        );
+      }
+    };
+    recognition.onerror = (event) => {
+      const permissionError =
+        event.error === "not-allowed" ||
+        event.error === "service-not-allowed" ||
+        event.error === "audio-capture";
+      setSpeechState(
+        permissionError ? "permission_error" : "recognition_error",
+      );
+      setPlannerMessage(
+        permissionError
+          ? "Microphone permission or audio access was unavailable. Type the request or allow microphone access and try again."
+          : `Speech recognition could not capture the request (${event.error}). Type it instead or try again.`,
+      );
+    };
+    recognition.onend = () => {
+      speechRecognitionRef.current = null;
+      setSpeechState((current) => (current === "listening" ? "idle" : current));
+    };
+
+    speechRecognitionRef.current = recognition;
+    setSpeechState("listening");
+    setPlannerMessage(
+      "Listening… Speak one payment request. Speech will only populate the composer.",
+    );
+    try {
+      recognition.start();
+    } catch {
+      speechRecognitionRef.current = null;
+      setSpeechState("recognition_error");
+      setPlannerMessage(
+        "Speech recognition could not start. Type the request instead or try again.",
+      );
+    }
   }
 
   async function checkWallet() {
@@ -460,8 +665,8 @@ export default function PolluxPage() {
           <textarea
             className={styles.intentInput}
             value={paymentIntent}
-            onChange={(event) => setPaymentIntent(event.target.value)}
-            placeholder="Pay my supplier in Brazil ₦600,000 for the second shipment."
+            onChange={(event) => updatePaymentIntent(event.target.value)}
+            placeholder="Pay my supplier in Bolivia ₦150,000 for the second shipment."
             rows={4}
             aria-describedby="planner-status"
           />
@@ -469,13 +674,15 @@ export default function PolluxPage() {
             <button
               type="button"
               className={styles.micButton}
-              aria-label="Voice input preview; speech recognition is not implemented"
-              title="Voice input coming later"
-              onClick={() =>
-                setPlannerMessage(
-                  "Voice input is a future capability. No microphone access or speech recognition was started.",
-                )
+              aria-label={
+                displayedSpeechState === "listening"
+                  ? "Stop listening"
+                  : "Speak payment request"
               }
+              aria-pressed={displayedSpeechState === "listening"}
+              title="Populate the composer with browser speech recognition"
+              disabled={displayedSpeechState === "unsupported"}
+              onClick={toggleSpeechInput}
             >
               <svg
                 aria-hidden="true"
@@ -489,12 +696,20 @@ export default function PolluxPage() {
                 <rect x="9" y="3" width="6" height="11" rx="3" />
                 <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
               </svg>
-              <span>Voice later</span>
+              <span>
+                {displayedSpeechState === "listening"
+                  ? "Listening…"
+                  : displayedSpeechState === "captured"
+                    ? "Speak again"
+                    : displayedSpeechState === "unsupported"
+                      ? "Voice unsupported"
+                      : "Speak request"}
+              </span>
             </button>
             <button
               type="button"
               className={styles.composerAction}
-              onClick={previewPaymentPlan}
+              onClick={planPayment}
             >
               Plan payment
               <span aria-hidden="true">↗</span>
@@ -505,8 +720,117 @@ export default function PolluxPage() {
             className={styles.plannerStatus}
             aria-live="polite"
           >
-            {plannerMessage}
+            {plannerMessage} Voice status:{" "}
+            {speechStateLabels[displayedSpeechState]}.
           </p>
+          {intentReview && (
+            <form
+              className={styles.notice}
+              aria-labelledby="intent-review-title"
+              onSubmit={(event) => {
+                event.preventDefault();
+                applyIntentPlan();
+              }}
+            >
+              <strong id="intent-review-title">Review understood intent</strong>
+              <p>Original request: “{intentReview.originalText}”</p>
+              <label className={styles.label} htmlFor="intent-amount">
+                Amount
+              </label>
+              <input
+                id="intent-amount"
+                className={styles.input}
+                inputMode="decimal"
+                value={intentReview.amount}
+                onChange={(event) =>
+                  updateIntentField("amount", event.target.value)
+                }
+              />
+              <small>
+                {intentReview.amount
+                  ? "Review and edit if needed."
+                  : "Needs confirmation — no explicit amount was found."}
+              </small>
+              <label className={styles.label} htmlFor="intent-currency">
+                Source currency
+              </label>
+              <input
+                id="intent-currency"
+                className={styles.input}
+                value={intentReview.sourceCurrency}
+                onChange={(event) =>
+                  updateIntentField(
+                    "sourceCurrency",
+                    event.target.value.toUpperCase(),
+                  )
+                }
+              />
+              <small>
+                {intentReview.sourceCurrency
+                  ? "Review and edit if needed."
+                  : "Needs confirmation — the currency was missing or ambiguous."}
+              </small>
+              <label className={styles.label} htmlFor="intent-recipient">
+                Recipient
+              </label>
+              <input
+                id="intent-recipient"
+                className={styles.input}
+                value={intentReview.recipient}
+                onChange={(event) =>
+                  updateIntentField("recipient", event.target.value)
+                }
+              />
+              <small>
+                {intentReview.recipient
+                  ? "Review and edit if needed."
+                  : "Needs confirmation — no recipient was found."}
+              </small>
+              <label className={styles.label} htmlFor="intent-country">
+                Destination country
+              </label>
+              <input
+                id="intent-country"
+                className={styles.input}
+                value={intentReview.destinationCountry}
+                onChange={(event) =>
+                  updateIntentField("destinationCountry", event.target.value)
+                }
+              />
+              <small>
+                {intentReview.destinationCountry
+                  ? "Review and edit if needed."
+                  : "Needs confirmation — no supported country name was found."}
+              </small>
+              <label className={styles.label} htmlFor="intent-purpose">
+                Purpose
+              </label>
+              <input
+                id="intent-purpose"
+                className={styles.input}
+                value={intentReview.purpose}
+                onChange={(event) =>
+                  updateIntentField("purpose", event.target.value)
+                }
+              />
+              <small>
+                {intentReview.purpose
+                  ? "Review and edit if needed."
+                  : "Needs confirmation — no payment purpose was found."}
+              </small>
+              <button
+                type="submit"
+                className={styles.primary}
+                disabled={!intentComplete || intentConfirmed}
+              >
+                {intentConfirmed ? "Plan applied" : "Use this plan"}
+              </button>
+              <p>
+                This action can only prefill the existing NGN amount. It cannot
+                create a rail transfer or submit settlement.
+              </p>
+            </form>
+          )}
         </section>
       </header>
 
@@ -518,9 +842,12 @@ export default function PolluxPage() {
           <span className={styles.capabilityIcon}>01</span>
           <div>
             <h2>Understand intent</h2>
-            <p>Future extraction of who, what, why, amount, and constraints.</p>
+            <p>
+              Local extraction of amount, currency, recipient, country, and
+              purpose.
+            </p>
           </div>
-          <span className={styles.previewTag}>Preview</span>
+          <span className={styles.previewTag}>Local</span>
         </article>
         <article className={styles.capabilityCard}>
           <span className={styles.capabilityIcon}>02</span>
