@@ -10,6 +10,15 @@ import {
   type NigerianBankTransferState,
 } from "./rails/nigerian-bank-transfer";
 import { parsePaymentIntent, type PaymentIntent } from "./payment-intent";
+import {
+  translatePaymentContext,
+  type PaymentTranslationResult,
+} from "./translation";
+import {
+  evaluateTransactionRisk,
+  type RiskAnalysisResult,
+  type RiskLevel,
+} from "./risk-engine";
 import styles from "./pollux.module.css";
 
 const steps = [
@@ -129,6 +138,7 @@ export default function PolluxPage() {
   );
   const [intentReview, setIntentReview] = useState<PaymentIntent | null>(null);
   const [intentConfirmed, setIntentConfirmed] = useState(false);
+  const [initialParsedAmount, setInitialParsedAmount] = useState("");
   const [speechState, setSpeechState] = useState<SpeechInputState>("idle");
   const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const speechSupported = useSyncExternalStore(
@@ -230,6 +240,44 @@ export default function PolluxPage() {
     intentReview.destinationCountry.trim() &&
     intentReview.purpose.trim(),
   );
+
+  const translationResult: PaymentTranslationResult | null =
+    intentConfirmed && intentReview
+      ? translatePaymentContext(
+          intentReview.originalText,
+          intentReview.purpose,
+          intentReview.destinationCountry,
+        )
+      : null;
+
+  const riskResult: RiskAnalysisResult | null =
+    intentConfirmed && intentReview
+      ? evaluateTransactionRisk({
+          originalText: intentReview.originalText,
+          reviewedAmount: intentReview.amount,
+          sourceCurrency: intentReview.sourceCurrency,
+          recipient: intentReview.recipient,
+          destinationCountry: intentReview.destinationCountry,
+          purpose: intentReview.purpose,
+          railAmount: amount,
+          initialParsedAmount: initialParsedAmount,
+        })
+      : null;
+
+  function getRiskBadgeClass(level?: RiskLevel) {
+    switch (level) {
+      case "Low":
+        return styles.riskBadgeLow;
+      case "Moderate":
+        return styles.riskBadgeModerate;
+      case "High":
+        return styles.riskBadgeHigh;
+      case "Extreme":
+        return styles.riskBadgeExtreme;
+      default:
+        return styles.unscoredBadge;
+    }
+  }
 
   const railState = railTransfer?.state;
   const screen: Screen = !railTransfer
@@ -375,19 +423,23 @@ export default function PolluxPage() {
     setPaymentIntent(value);
     setIntentReview(null);
     setIntentConfirmed(false);
+    setInitialParsedAmount("");
   }
 
   function planPayment() {
     if (!paymentIntent.trim()) {
       setIntentReview(null);
       setIntentConfirmed(false);
+      setInitialParsedAmount("");
       setPlannerMessage(
         "Describe a payment first. Typed input remains available even when voice input is unsupported.",
       );
       return;
     }
 
-    setIntentReview(parsePaymentIntent(paymentIntent));
+    const parsed = parsePaymentIntent(paymentIntent);
+    setIntentReview(parsed);
+    setInitialParsedAmount(parsed.amount);
     setIntentConfirmed(false);
     setPlannerMessage(
       "Review every field below. Missing values are left blank and must be confirmed before the plan can be used.",
@@ -417,11 +469,11 @@ export default function PolluxPage() {
     if (canPrefillNgn) {
       setAmount(String(parsedAmount));
       setPlannerMessage(
-        "Plan confirmed. The reviewed NGN amount now prefills the existing payment flow; no rail or settlement action has started.",
+        "Plan confirmed. Payment context translation and explainable risk analysis are available below. The reviewed NGN amount prefills the rail flow; no rail or settlement action has started.",
       );
     } else {
       setPlannerMessage(
-        "Plan confirmed, but its amount was not applied because the current working rail accepts NGN amounts from ₦1,000 to ₦10,000,000. No payment action has started.",
+        "Plan confirmed. Payment context translation and explainable risk analysis are available below. The amount was not applied because the current working rail accepts NGN amounts from ₦1,000 to ₦10,000,000. No payment action has started.",
       );
     }
     setIntentConfirmed(true);
@@ -621,12 +673,18 @@ export default function PolluxPage() {
             className={styles.languageButton}
             onClick={() =>
               setPlannerMessage(
-                "Language and translation handling are interface previews only; no translation has been performed.",
+                translationResult?.isTranslated
+                  ? `Active corridor: ${intentReview?.destinationCountry} (Spanish context: “${translationResult.translatedPurpose}”). Settlement data remains in its original form.`
+                  : "Language translation provides deterministic Spanish context for Bolivia and Latin American corridors while strictly isolating settlement data.",
               )
             }
           >
-            EN
-            <small>Language preview</small>
+            {translationResult?.isTranslated ? "ES · Bolivia" : "EN"}
+            <small>
+              {translationResult?.isTranslated
+                ? "Spanish context active"
+                : "Language preview"}
+            </small>
           </button>
           <Link className={styles.demoLink} href={withApiKey("/")}>
             Pollar demo ↗
@@ -829,6 +887,100 @@ export default function PolluxPage() {
                 This action can only prefill the existing NGN amount. It cannot
                 create a rail transfer or submit settlement.
               </p>
+              {intentConfirmed && translationResult && riskResult && (
+                <div
+                  className={styles.intelligenceCard}
+                  aria-label="Pollux payment intelligence"
+                >
+                  <div className={styles.intelligenceSubpanel}>
+                    <div className={styles.intelligenceSubpanelTop}>
+                      <strong>
+                        Bridge language · Payment-context translation
+                      </strong>
+                      <span className={styles.previewTag}>
+                        {translationResult.isTranslated
+                          ? `Spanish (${intentReview.destinationCountry || "Bolivia"})`
+                          : "Original preserved"}
+                      </span>
+                    </div>
+                    <dl className={styles.details} style={{ margin: "4px 0 0" }}>
+                      <div className={styles.intelligenceDataRow}>
+                        <dt>Original request text</dt>
+                        <dd>“{translationResult.originalText}”</dd>
+                      </div>
+                      <div className={styles.intelligenceDataRow}>
+                        <dt>Payment purpose (Original)</dt>
+                        <dd>
+                          {translationResult.originalPurpose || "None specified"}
+                        </dd>
+                      </div>
+                      <div className={styles.intelligenceDataRow}>
+                        <dt>
+                          Recipient-facing context (
+                          {translationResult.targetLanguage === "es"
+                            ? "Spanish"
+                            : "English"}
+                          )
+                        </dt>
+                        <dd>
+                          <strong>
+                            {translationResult.translatedPurpose ||
+                              translationResult.originalPurpose ||
+                              "None"}
+                          </strong>
+                        </dd>
+                      </div>
+                      <div className={styles.intelligenceDataRow}>
+                        <dt>Corridor destination</dt>
+                        <dd>{intentReview.destinationCountry || "Unspecified"}</dd>
+                      </div>
+                    </dl>
+                    <p style={{ margin: 0, fontSize: "10px", color: "#92899f" }}>
+                      {translationResult.explanation}
+                    </p>
+                    <p className={styles.notice} style={{ margin: 0 }}>
+                      {translationResult.settlementSeparationNote}
+                    </p>
+                  </div>
+
+                  <div className={styles.intelligenceSubpanel}>
+                    <div className={styles.intelligenceSubpanelTop}>
+                      <strong>Explainable transaction risk</strong>
+                      <span className={getRiskBadgeClass(riskResult.level)}>
+                        {riskResult.level} · {riskResult.headline}
+                      </span>
+                    </div>
+                    <div className={styles.reviewCallout}>
+                      <strong>What to review before paying</strong>
+                      <span>{riskResult.reviewAction}</span>
+                    </div>
+                    <strong style={{ fontSize: "10px", color: "#c8c0d1" }}>
+                      Evaluation reasons:
+                    </strong>
+                    <ul className={styles.reasonsList}>
+                      {riskResult.reasons.map((reason, idx) => (
+                        <li key={idx}>{reason}</li>
+                      ))}
+                    </ul>
+                    <p style={{ margin: 0, fontSize: "10px", color: "#92899f" }}>
+                      Pollux risk analysis runs locally. It never accuses
+                      recipients, claims fraud, or invents fake confidence
+                      percentages.
+                    </p>
+                  </div>
+
+                  <p className={styles.notice} style={{ margin: 0 }}>
+                    Neither translation nor risk analysis has started or
+                    advanced this payment. You must still review the transfer
+                    details and explicitly continue into the Nigerian rail
+                    below.
+                  </p>
+
+                  <a href="#rail-demo" className={styles.continueRailAction}>
+                    Continue to Nigerian rail transfer ↓
+                  </a>
+                </div>
+              )}
             </form>
           )}
         </section>
@@ -854,10 +1006,14 @@ export default function PolluxPage() {
           <div>
             <h2>Bridge language</h2>
             <p>
-              Future translation of payment descriptions without losing meaning.
+              {translationResult?.isTranslated
+                ? `Active · Spanish corridor context (${translationResult.translatedPurpose}) strictly isolated from settlement.`
+                : "Deterministic translation of payment descriptions for Spanish corridors."}
             </p>
           </div>
-          <span className={styles.previewTag}>Preview</span>
+          <span className={styles.previewTag}>
+            {translationResult?.isTranslated ? "Active" : "Preview"}
+          </span>
         </article>
         <article className={styles.capabilityCard}>
           <span className={styles.capabilityIcon}>03</span>
@@ -871,9 +1027,15 @@ export default function PolluxPage() {
           <span className={styles.capabilityIcon}>04</span>
           <div>
             <h2>Explain risk</h2>
-            <p>Future contextual checks with reasons a human can understand.</p>
+            <p>
+              {riskResult
+                ? `Active · ${riskResult.headline} (${riskResult.level} risk) with objective, explainable signals.`
+                : "Deterministic contextual checks with reasons a human can understand."}
+            </p>
           </div>
-          <span className={styles.previewTag}>Preview</span>
+          <span className={styles.previewTag}>
+            {riskResult ? "Active" : "Preview"}
+          </span>
         </article>
       </section>
 
@@ -933,35 +1095,89 @@ export default function PolluxPage() {
               <span className={styles.eyebrow}>EXPLAINABLE RISK</span>
               <h2 id="risk-title">Know what is being checked.</h2>
             </div>
-            <span className={styles.unscoredBadge}>No analysis run</span>
+            <span className={getRiskBadgeClass(riskResult?.level)}>
+              {riskResult
+                ? `${riskResult.level} · ${riskResult.headline}`
+                : "No analysis run"}
+            </span>
           </div>
           <p>
-            A future risk engine will show the level and the reasons behind it.
-            This shell does not produce a fraud or compliance result.
+            {riskResult
+              ? "Deterministic local evaluation based on payment context, amounts, and counterparty signals. Never claims fraud, never accuses recipients, and never invents fake probabilities."
+              : "Plan and confirm an intent above to run the explainable risk engine. This engine does not produce a fraud accusation or invent fake confidence percentages."}
           </p>
           <div
             className={styles.riskScale}
-            aria-label="Risk levels; none selected"
+            aria-label={`Risk levels; ${riskResult ? `${riskResult.level} active` : "none selected"}`}
           >
-            <span className={styles.riskLow}>Low</span>
-            <span className={styles.riskModerate}>Moderate</span>
-            <span className={styles.riskHigh}>High</span>
-            <span className={styles.riskExtreme}>Extreme</span>
+            <span
+              className={`${styles.riskLow} ${riskResult?.level === "Low" ? styles.riskScaleActive : ""}`}
+            >
+              Low {riskResult?.level === "Low" ? "✓" : ""}
+            </span>
+            <span
+              className={`${styles.riskModerate} ${riskResult?.level === "Moderate" ? styles.riskScaleActive : ""}`}
+            >
+              Moderate {riskResult?.level === "Moderate" ? "✓" : ""}
+            </span>
+            <span
+              className={`${styles.riskHigh} ${riskResult?.level === "High" ? styles.riskScaleActive : ""}`}
+            >
+              High {riskResult?.level === "High" ? "✓" : ""}
+            </span>
+            <span
+              className={`${styles.riskExtreme} ${riskResult?.level === "Extreme" ? styles.riskScaleActive : ""}`}
+            >
+              Extreme {riskResult?.level === "Extreme" ? "✓" : ""}
+            </span>
           </div>
           <dl className={styles.riskChecks}>
             <div>
               <dt>Payment context</dt>
-              <dd>Not evaluated</dd>
+              <dd>
+                {riskResult
+                  ? riskResult.checksSummary.paymentContext
+                  : "Not evaluated"}
+              </dd>
             </div>
             <div>
               <dt>Recipient signals</dt>
-              <dd>Not evaluated</dd>
+              <dd>
+                {riskResult
+                  ? riskResult.checksSummary.recipientSignals
+                  : "Not evaluated"}
+              </dd>
+            </div>
+            <div>
+              <dt>Amount consistency</dt>
+              <dd>
+                {riskResult
+                  ? riskResult.checksSummary.amountConsistency
+                  : "Not evaluated"}
+              </dd>
             </div>
             <div>
               <dt>Route exposure</dt>
-              <dd>Not evaluated</dd>
+              <dd>
+                {riskResult
+                  ? riskResult.checksSummary.routeExposure
+                  : "Not evaluated"}
+              </dd>
             </div>
           </dl>
+          {riskResult && (
+            <div style={{ marginTop: "16px", display: "grid", gap: "10px" }}>
+              <div className={styles.reviewCallout}>
+                <strong>What to review</strong>
+                <span>{riskResult.reviewAction}</span>
+              </div>
+              <ul className={styles.reasonsList}>
+                {riskResult.reasons.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
 
         <section
