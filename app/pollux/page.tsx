@@ -19,6 +19,7 @@ import {
   type RiskAnalysisResult,
   type RiskLevel,
 } from "./risk-engine";
+import { X402Intelligence } from "./X402Intelligence";
 import styles from "./pollux.module.css";
 
 const steps = [
@@ -1005,6 +1006,11 @@ export default function PolluxPage() {
                       {translationResult.settlementSeparationNote}
                     </p>
                   </div>
+
+                  <X402Intelligence
+                    key={JSON.stringify(confirmedIntent)}
+                    disabled={journeyLocked}
+                  />
 
                   <div className={styles.intelligenceSubpanel}>
                     <div className={styles.intelligenceSubpanelTop}>
