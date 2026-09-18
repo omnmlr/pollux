@@ -1,9 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePollar } from "@pollar/react";
 import { useApiKeyHref } from "@/app/_useApiKeyHref";
+import {
+  NigerianBankTransferAdapter,
+  type NigerianBankTransferSnapshot,
+  type NigerianBankTransferState,
+} from "./rails/nigerian-bank-transfer";
 import styles from "./pollux.module.css";
 
 const steps = [
@@ -13,45 +18,292 @@ const steps = [
   "USDC settlement",
   "Bolivia handoff",
 ];
+
+const railStateLabels: Record<NigerianBankTransferState, string> = {
+  awaiting_payment: "Awaiting payment · simulated",
+  payment_submitted: "Payment submitted · simulated",
+  verifying: "Verifying · simulated/manual",
+  verified: "Verified · simulated/manual",
+  failed: "Failed · simulated/manual",
+};
+
+type Screen =
+  | "transfer_details"
+  | "ngn_deposit"
+  | "rail_verification"
+  | "usdc_settlement"
+  | "bolivia_handoff"
+  | "complete";
+
+type ProgressStatus = "pending" | "active" | "complete" | "blocked";
+type StellarSettlementState =
+  "not_started" | "ready" | "pending" | "success" | "error";
+type BoliviaHandoffPreview = "not_started" | "ready" | "complete";
+
 const money = (amount: number, currency: string) =>
   new Intl.NumberFormat("en", { style: "currency", currency }).format(amount);
 
+function activeNetworkIsTestnet() {
+  const customApiKey = new URLSearchParams(window.location.search).get(
+    "apiKey",
+  );
+  const savedDemoNetwork = localStorage.getItem("pollar-demo-network");
+  return customApiKey
+    ? customApiKey.split("_")[1] === "testnet"
+    : savedDemoNetwork !== "mainnet";
+}
+
+function subscribeToNetworkChange(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  return () => window.removeEventListener("storage", onChange);
+}
+
 export default function PolluxPage() {
-  const { isAuthenticated, openLoginModal, enabledAssets, refreshAssets } =
-    usePollar();
+  const {
+    isAuthenticated,
+    openLoginModal,
+    enabledAssets,
+    refreshAssets,
+    walletBalance,
+    refreshWalletBalance,
+    runTx,
+    tx,
+  } = usePollar();
   const withApiKey = useApiKeyHref();
+  const [paymentIntent, setPaymentIntent] = useState("");
+  const [plannerMessage, setPlannerMessage] = useState(
+    "Intent planning, translation, voice, routing, and risk analysis are product previews in this milestone.",
+  );
   const [amount, setAmount] = useState("150000");
-  const [step, setStep] = useState(0);
-  const [reference, setReference] = useState("");
+  const adapterRef = useRef<NigerianBankTransferAdapter | null>(null);
+  const [railTransfer, setRailTransfer] =
+    useState<NigerianBankTransferSnapshot | null>(null);
+  const [settlementState, setSettlementState] =
+    useState<StellarSettlementState>("not_started");
+  const [settlementDestination, setSettlementDestination] = useState("");
+  const [settlementAmount, setSettlementAmount] = useState("");
+  const [settlementHash, setSettlementHash] = useState("");
+  const [settlementError, setSettlementError] = useState("");
+  const [submittedSettlementAmount, setSubmittedSettlementAmount] =
+    useState("");
+  const [settlementReviewOpen, setSettlementReviewOpen] = useState(false);
+  const isTestnet = useSyncExternalStore(
+    subscribeToNetworkChange,
+    activeNetworkIsTestnet,
+    () => true,
+  );
+  const [handoffPreview, setHandoffPreview] =
+    useState<BoliviaHandoffPreview>("not_started");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [walletError, setWalletError] = useState("");
+  const [railError, setRailError] = useState("");
   const ngn = Number(amount);
   const valid =
     /^\d+(\.\d{1,2})?$/.test(amount) && ngn >= 1000 && ngn <= 10000000;
+  const transferNgn = railTransfer?.expectedAmount.amount ?? (valid ? ngn : 0);
   // Fixed illustrative rates only. Replace with a server-issued quote before live use.
-  const usdc = valid ? ngn / 1500 : 0;
+  const usdc = transferNgn / 1500;
   const bob = usdc * 6.9;
+  const settledBob = Number(submittedSettlementAmount || 0) * 6.9;
+  const settlementAmountValid =
+    /^\d+(\.\d{1,7})?$/.test(settlementAmount) && Number(settlementAmount) > 0;
+  const stellarBalances =
+    walletBalance.step === "loaded"
+      ? walletBalance.data.balances.filter(
+          (balance) => (balance.chain ?? "STELLAR") === "STELLAR",
+        )
+      : [];
   const assets =
     isAuthenticated && enabledAssets.step === "loaded"
-      ? enabledAssets.data.assets.filter((a) => a.code === "USDC")
+      ? enabledAssets.data.assets.filter((asset) => asset.code === "USDC")
       : [];
-  const readiness = !isAuthenticated
-    ? "Sign in to check your wallet"
-    : enabledAssets.step !== "loaded"
-      ? "Wallet readiness not checked"
-      : assets.length === 0
-        ? "USDC is not available for this app"
-        : assets.some((a) => a.trustlineEstablished)
-          ? "USDC trustline detected · settlement not connected"
-          : "USDC trustline not opened";
+  const enabledUsdcAsset = assets.find(
+    (asset) => asset.trustlineEstablished && Boolean(asset.issuer),
+  );
+  const usdcBalance = stellarBalances.find(
+    (balance) =>
+      balance.type !== "native" &&
+      balance.type !== "token" &&
+      balance.code === "USDC" &&
+      "issuer" in balance &&
+      Boolean(balance.issuer) &&
+      balance.issuer === enabledUsdcAsset?.issuer,
+  );
+  const readiness = !isTestnet
+    ? "Mainnet settlement is disabled in Pollux"
+    : !isAuthenticated
+      ? "Sign in to check your wallet"
+      : enabledAssets.step !== "loaded" || walletBalance.step !== "loaded"
+        ? "Wallet readiness not checked"
+        : assets.length === 0
+          ? "USDC is not available for this app"
+          : assets.some((a) => a.trustlineEstablished)
+            ? usdcBalance
+              ? `USDC ready on Stellar Testnet · ${usdcBalance.available ?? "unknown"} available`
+              : "USDC trustline detected · no spendable USDC balance found"
+            : "USDC trustline not opened";
+
+  useEffect(() => {
+    if (isAuthenticated && walletBalance.step === "idle") {
+      refreshWalletBalance().catch(() => {});
+    }
+  }, [isAuthenticated, walletBalance.step, refreshWalletBalance]);
+
+  const railState = railTransfer?.state;
+  const screen: Screen = !railTransfer
+    ? "transfer_details"
+    : railState === "awaiting_payment"
+      ? "ngn_deposit"
+      : railState === "payment_submitted" ||
+          railState === "verifying" ||
+          railState === "failed"
+        ? "rail_verification"
+        : handoffPreview === "ready"
+          ? "bolivia_handoff"
+          : handoffPreview === "complete"
+            ? "complete"
+            : "usdc_settlement";
+
+  const screenIndex: Record<Screen, number> = {
+    transfer_details: 0,
+    ngn_deposit: 1,
+    rail_verification: 2,
+    usdc_settlement: 3,
+    bolivia_handoff: 4,
+    complete: 4,
+  };
+  const screenTitles: Record<Screen, string> = {
+    transfer_details: steps[0],
+    ngn_deposit: steps[1],
+    rail_verification: steps[2],
+    usdc_settlement: steps[3],
+    bolivia_handoff: steps[4],
+    complete: "Mock handoff preview complete",
+  };
+  const currentStep = screenIndex[screen];
+
+  const paymentSubmitted =
+    railState === "payment_submitted" ||
+    railState === "verifying" ||
+    railState === "verified" ||
+    railState === "failed";
+  const progress: ProgressStatus[] = [
+    railTransfer ? "complete" : "active",
+    !railTransfer
+      ? "pending"
+      : railState === "awaiting_payment"
+        ? "active"
+        : paymentSubmitted
+          ? "complete"
+          : "blocked",
+    railState === "verified"
+      ? "complete"
+      : railState === "failed"
+        ? "blocked"
+        : railState === "payment_submitted" || railState === "verifying"
+          ? "active"
+          : "pending",
+    railState !== "verified"
+      ? "pending"
+      : settlementState === "success"
+        ? "complete"
+        : "active",
+    handoffPreview === "complete"
+      ? "complete"
+      : handoffPreview === "ready"
+        ? "active"
+        : "pending",
+  ];
+
+  function startTransfer() {
+    if (!valid) return;
+
+    try {
+      const adapter = NigerianBankTransferAdapter.create(ngn);
+      adapterRef.current = adapter;
+      setRailTransfer(adapter.getSnapshot());
+      setSettlementState("not_started");
+      setSettlementAmount((ngn / 1500).toFixed(2));
+      setSettlementDestination("");
+      setSettlementHash("");
+      setSettlementError("");
+      setSubmittedSettlementAmount("");
+      setSettlementReviewOpen(false);
+      setHandoffPreview("not_started");
+      setRailError("");
+    } catch (caught) {
+      setRailError(
+        caught instanceof Error
+          ? caught.message
+          : "Could not create the demo rail transfer.",
+      );
+    }
+  }
+
+  function updateRail(
+    action: (
+      adapter: NigerianBankTransferAdapter,
+    ) => NigerianBankTransferSnapshot,
+  ) {
+    const adapter = adapterRef.current;
+    if (!adapter) {
+      setRailError("The in-memory rail transfer is unavailable. Start again.");
+      return null;
+    }
+
+    try {
+      const next = action(adapter);
+      setRailTransfer(next);
+      setRailError("");
+      return next;
+    } catch (caught) {
+      setRailError(
+        caught instanceof Error
+          ? caught.message
+          : "The rail state could not be updated.",
+      );
+      return null;
+    }
+  }
+
+  function confirmRailVerification() {
+    const next = updateRail((adapter) => adapter.confirmVerification());
+    if (next?.state === "verified") {
+      // Local verification unlocks only the settlement stage. It never marks
+      // Stellar settlement as successful.
+      setSettlementState("ready");
+    }
+  }
+
+  function resetDemo() {
+    adapterRef.current = null;
+    setRailTransfer(null);
+    setSettlementState("not_started");
+    setSettlementDestination("");
+    setSettlementAmount("");
+    setSettlementHash("");
+    setSettlementError("");
+    setSubmittedSettlementAmount("");
+    setSettlementReviewOpen(false);
+    setHandoffPreview("not_started");
+    setRailError("");
+  }
+
+  function previewPaymentPlan() {
+    setPlannerMessage(
+      paymentIntent.trim()
+        ? "Planner preview only — your description has not been parsed or submitted. Continue with the structured Nigerian rail demo below."
+        : "Describe a payment to preview the future planning experience. No intent parser is connected yet.",
+    );
+  }
 
   async function checkWallet() {
     setBusy(true);
-    setError("");
+    setWalletError("");
     try {
-      await refreshAssets();
+      await Promise.all([refreshAssets(), refreshWalletBalance()]);
     } catch {
-      setError(
+      setWalletError(
         "Could not refresh wallet readiness. Try again or open wallet assets.",
       );
     } finally {
@@ -59,68 +311,422 @@ export default function PolluxPage() {
     }
   }
 
+  async function submitSettlement() {
+    setSettlementReviewOpen(false);
+    setSettlementError("");
+    setSettlementHash("");
+    setHandoffPreview("not_started");
+
+    if (railTransfer?.state !== "verified") {
+      setSettlementState("error");
+      setSettlementError(
+        "The simulated Nigerian rail must be verified before settlement.",
+      );
+      return;
+    }
+    if (!activeNetworkIsTestnet()) {
+      setSettlementState("error");
+      setSettlementError(
+        "Pollux only permits Stellar Testnet settlement. Switch back to Testnet and retry.",
+      );
+      return;
+    }
+    if (!isAuthenticated) {
+      setSettlementState("error");
+      setSettlementError("Sign in with Pollar before submitting settlement.");
+      return;
+    }
+    if (
+      !enabledUsdcAsset ||
+      !usdcBalance ||
+      usdcBalance.type === "native" ||
+      usdcBalance.type === "token"
+    ) {
+      setSettlementState("error");
+      setSettlementError(
+        "A spendable Stellar Testnet USDC balance was not found. Refresh wallet readiness and retry.",
+      );
+      return;
+    }
+    if (!settlementDestination.trim() || !settlementAmountValid) {
+      setSettlementState("error");
+      setSettlementError(
+        "Enter a destination and a positive USDC amount with no more than seven decimal places.",
+      );
+      return;
+    }
+
+    setSettlementState("pending");
+    try {
+      const outcome = await runTx("payment", {
+        destination: settlementDestination.trim(),
+        asset: {
+          type: usdcBalance.type,
+          code: usdcBalance.code,
+          issuer: usdcBalance.issuer,
+        },
+        amount: settlementAmount.trim(),
+      } as never);
+
+      if (outcome.hash) setSettlementHash(outcome.hash);
+      if (outcome.status === "success") {
+        setSubmittedSettlementAmount(settlementAmount.trim());
+        setSettlementState("success");
+        setHandoffPreview("ready");
+        return;
+      }
+      if (outcome.status === "pending") {
+        setSettlementState("pending");
+        return;
+      }
+
+      setSettlementState("error");
+      setSettlementError(
+        outcome.details ??
+          outcome.message ??
+          "Pollar could not complete the Stellar Testnet settlement.",
+      );
+    } catch (caught) {
+      setSettlementState("error");
+      setSettlementError(
+        caught instanceof Error
+          ? caught.message
+          : "Pollar could not complete the Stellar Testnet settlement.",
+      );
+    }
+  }
+
   return (
     <div className={styles.page}>
-      <div className={styles.top}>
-        <Link href={withApiKey("/")}>← Pollar demo</Link>
-        <span>HACKATHON PREVIEW · NO MONEY MOVES</span>
-      </div>
-      <header className={styles.hero}>
-        <div className={styles.eyebrow}>✦ POLLUX / CROSS-BORDER PAYMENTS</div>
-        <h1>
-          Local money.
-          <br />
-          <em>Further possibilities.</em>
-        </h1>
-        <p>
-          From a bank transfer in Nigeria to a payout in Bolivia. One clear
-          journey, with settlement built around Pollar and Stellar.
-        </p>
-        <div className={styles.route}>
-          <span>NG Nigeria · NGN</span>
-          <span aria-hidden="true">→</span>
-          <span>Stellar · USDC</span>
-          <span aria-hidden="true">→</span>
-          <span>BO Bolivia · BOB</span>
+      <div className={styles.ambientGlow} aria-hidden="true" />
+      <nav className={styles.top} aria-label="Pollux navigation">
+        <Link className={styles.brand} href={withApiKey("/pollux")}>
+          <span className={styles.brandMark}>P</span>
+          <span>
+            <strong>Pollux</strong>
+            <small>Payment intelligence</small>
+          </span>
+        </Link>
+        <div className={styles.topActions}>
+          <span className={styles.environmentBadge}>
+            Stellar Testnet · Test assets only
+          </span>
+          <button
+            type="button"
+            className={styles.languageButton}
+            onClick={() =>
+              setPlannerMessage(
+                "Language and translation handling are interface previews only; no translation has been performed.",
+              )
+            }
+          >
+            EN
+            <small>Language preview</small>
+          </button>
+          <Link className={styles.demoLink} href={withApiKey("/")}>
+            Pollar demo ↗
+          </Link>
         </div>
+      </nav>
+      <header className={styles.hero}>
+        <div className={styles.heroCopy}>
+          <div className={styles.eyebrow}>
+            PAYMENT INTELLIGENCE · PRODUCT PREVIEW
+          </div>
+          <h1>
+            Payments that
+            <br />
+            <em>understand you.</em>
+          </h1>
+          <p>
+            Describe what needs to happen. Pollux is designed to understand the
+            intent, check the payment, recommend a route, and coordinate the
+            complexity underneath.
+          </p>
+          <div className={styles.heroSignals} aria-label="Pollux product focus">
+            <span>Intent-aware</span>
+            <span>Explainable</span>
+            <span>Rail-agnostic</span>
+          </div>
+        </div>
+        <section className={styles.composer} aria-labelledby="composer-title">
+          <div className={styles.composerTop}>
+            <div>
+              <span className={styles.assistantDot} aria-hidden="true" />
+              <strong id="composer-title">What would you like to pay?</strong>
+            </div>
+            <span className={styles.previewTag}>Intent preview</span>
+          </div>
+          <textarea
+            className={styles.intentInput}
+            value={paymentIntent}
+            onChange={(event) => setPaymentIntent(event.target.value)}
+            placeholder="Pay my supplier in Brazil ₦600,000 for the second shipment."
+            rows={4}
+            aria-describedby="planner-status"
+          />
+          <div className={styles.composerControls}>
+            <button
+              type="button"
+              className={styles.micButton}
+              aria-label="Voice input preview; speech recognition is not implemented"
+              title="Voice input coming later"
+              onClick={() =>
+                setPlannerMessage(
+                  "Voice input is a future capability. No microphone access or speech recognition was started.",
+                )
+              }
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+              >
+                <rect x="9" y="3" width="6" height="11" rx="3" />
+                <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
+              </svg>
+              <span>Voice later</span>
+            </button>
+            <button
+              type="button"
+              className={styles.composerAction}
+              onClick={previewPaymentPlan}
+            >
+              Plan payment
+              <span aria-hidden="true">↗</span>
+            </button>
+          </div>
+          <p
+            id="planner-status"
+            className={styles.plannerStatus}
+            aria-live="polite"
+          >
+            {plannerMessage}
+          </p>
+        </section>
       </header>
+
+      <section
+        className={styles.capabilityGrid}
+        aria-label="Planned intelligence capabilities"
+      >
+        <article className={styles.capabilityCard}>
+          <span className={styles.capabilityIcon}>01</span>
+          <div>
+            <h2>Understand intent</h2>
+            <p>Future extraction of who, what, why, amount, and constraints.</p>
+          </div>
+          <span className={styles.previewTag}>Preview</span>
+        </article>
+        <article className={styles.capabilityCard}>
+          <span className={styles.capabilityIcon}>02</span>
+          <div>
+            <h2>Bridge language</h2>
+            <p>
+              Future translation of payment descriptions without losing meaning.
+            </p>
+          </div>
+          <span className={styles.previewTag}>Preview</span>
+        </article>
+        <article className={styles.capabilityCard}>
+          <span className={styles.capabilityIcon}>03</span>
+          <div>
+            <h2>Recommend a route</h2>
+            <p>Future comparison of available rails, cost, speed, and reach.</p>
+          </div>
+          <span className={styles.previewTag}>Preview</span>
+        </article>
+        <article className={styles.capabilityCard}>
+          <span className={styles.capabilityIcon}>04</span>
+          <div>
+            <h2>Explain risk</h2>
+            <p>Future contextual checks with reasons a human can understand.</p>
+          </div>
+          <span className={styles.previewTag}>Preview</span>
+        </article>
+      </section>
+
+      <section className={styles.routePanel} aria-labelledby="route-title">
+        <div className={styles.sectionHeading}>
+          <div>
+            <span className={styles.eyebrow}>ROUTE PREVIEW</span>
+            <h2 id="route-title">One request. The right path underneath.</h2>
+          </div>
+          <span className={styles.previewTag}>Illustrative</span>
+        </div>
+        <div className={styles.routeFlow}>
+          <div className={styles.routeNode}>
+            <span>01</span>
+            <strong>Local rail</strong>
+            <small>Nigeria bank transfer · simulated</small>
+          </div>
+          <span className={styles.routeArrow} aria-hidden="true">
+            →
+          </span>
+          <div className={`${styles.routeNode} ${styles.polluxNode}`}>
+            <span>02 · ORCHESTRATION</span>
+            <strong>Pollux</strong>
+            <small>Intent · policy · route intelligence</small>
+          </div>
+          <span className={styles.routeArrow} aria-hidden="true">
+            →
+          </span>
+          <div className={styles.routeNode}>
+            <span>03</span>
+            <strong>Pollar</strong>
+            <small>Settlement infrastructure</small>
+          </div>
+          <span className={styles.routeArrow} aria-hidden="true">
+            →
+          </span>
+          <div className={styles.routeNode}>
+            <span>04 · TECHNICAL</span>
+            <strong>Stellar settlement</strong>
+            <small>Testnet · real Pollar payment</small>
+          </div>
+          <span className={styles.routeArrow} aria-hidden="true">
+            →
+          </span>
+          <div className={styles.routeNode}>
+            <span>05</span>
+            <strong>Destination payout</strong>
+            <small>Bolivia BOB · mocked preview</small>
+          </div>
+        </div>
+      </section>
+
+      <div className={styles.intelligenceGrid}>
+        <section className={styles.riskPanel} aria-labelledby="risk-title">
+          <div className={styles.sectionHeading}>
+            <div>
+              <span className={styles.eyebrow}>EXPLAINABLE RISK</span>
+              <h2 id="risk-title">Know what is being checked.</h2>
+            </div>
+            <span className={styles.unscoredBadge}>No analysis run</span>
+          </div>
+          <p>
+            A future risk engine will show the level and the reasons behind it.
+            This shell does not produce a fraud or compliance result.
+          </p>
+          <div
+            className={styles.riskScale}
+            aria-label="Risk levels; none selected"
+          >
+            <span className={styles.riskLow}>Low</span>
+            <span className={styles.riskModerate}>Moderate</span>
+            <span className={styles.riskHigh}>High</span>
+            <span className={styles.riskExtreme}>Extreme</span>
+          </div>
+          <dl className={styles.riskChecks}>
+            <div>
+              <dt>Payment context</dt>
+              <dd>Not evaluated</dd>
+            </div>
+            <div>
+              <dt>Recipient signals</dt>
+              <dd>Not evaluated</dd>
+            </div>
+            <div>
+              <dt>Route exposure</dt>
+              <dd>Not evaluated</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section
+          className={styles.clarityPanel}
+          aria-labelledby="clarity-title"
+        >
+          <span className={styles.eyebrow}>COMPLEXITY, HIDDEN</span>
+          <h2 id="clarity-title">
+            You describe the outcome. Pollux handles the path.
+          </h2>
+          <div className={styles.clarityRows}>
+            <div>
+              <span>You say</span>
+              <strong>“Pay my supplier.”</strong>
+            </div>
+            <div>
+              <span>Pollux plans</span>
+              <strong>Intent · checks · rail · handoff</strong>
+            </div>
+            <div>
+              <span>You see</span>
+              <strong>A clear status and proof</strong>
+            </div>
+          </div>
+          <details className={styles.technicalDetails}>
+            <summary>Technical payment layer</summary>
+            <p>
+              Pollar remains central to settlement infrastructure. Stellar
+              Testnet and USDC proof will appear here only after a real
+              confirmed transaction exists.
+            </p>
+          </details>
+        </section>
+      </div>
+
+      <section id="rail-demo" className={styles.workbenchHeader}>
+        <div>
+          <span className={styles.eyebrow}>WORKING RAIL · M3</span>
+          <h2>Nigerian bank-transfer sandbox</h2>
+          <p>
+            The intelligence layer above is a product preview. The adapter flow
+            below is the current typed, in-memory implementation.
+          </p>
+        </div>
+        <span className={styles.simulationBadge}>Simulated / manual</span>
+      </section>
+
       <div className={styles.grid}>
-        <section className={styles.card} aria-labelledby="flow-title">
+        <section
+          className={`${styles.card} ${styles.flowCard}`}
+          aria-labelledby="flow-title"
+        >
           <div className={styles.cardTop}>
-            <span className={styles.eyebrow}>YOUR TRANSFER</span>
-            <span>0{Math.min(step + 1, 5)} / 05</span>
+            <span className={styles.eyebrow}>RAIL EXECUTION</span>
+            <span>0{currentStep + 1} / 05</span>
           </div>
           <ol className={styles.progress} aria-label="Transfer progress">
             {steps.map((label, index) => (
               <li
                 key={label}
-                aria-current={step === index ? "step" : undefined}
-                className={index <= step ? styles.active : ""}
+                aria-current={progress[index] === "active" ? "step" : undefined}
+                aria-label={`${label}: ${progress[index]}`}
+                className={
+                  progress[index] === "active" || progress[index] === "complete"
+                    ? styles.active
+                    : ""
+                }
               >
-                <span>{index < step ? "✓" : index + 1}</span>
+                <span>
+                  {progress[index] === "complete"
+                    ? "✓"
+                    : progress[index] === "blocked"
+                      ? "!"
+                      : index + 1}
+                </span>
                 <small>{label}</small>
               </li>
             ))}
           </ol>
           <div aria-live="polite">
-            <h2 id="flow-title">
-              {step === 5 ? "Demo handoff complete" : steps[step]}
-            </h2>
-            {step === 0 && (
+            <h2 id="flow-title">{screenTitles[screen]}</h2>
+            {screen === "transfer_details" && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (valid) {
-                    setReference(
-                      `PLX-DEMO-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
-                    );
-                    setStep(1);
-                  }
+                  startTransfer();
                 }}
               >
                 <p>
-                  Explore the Nigeria → Bolivia corridor with an illustrative
-                  quote.
+                  Start the working Nigerian bank-transfer adapter with a
+                  structured amount. The destination estimate remains
+                  illustrative.
                 </p>
                 <label className={styles.label} htmlFor="ngn">
                   You send · NGN
@@ -146,7 +752,7 @@ export default function PolluxPage() {
                 </button>
               </form>
             )}
-            {step === 1 && (
+            {screen === "ngn_deposit" && railTransfer && (
               <>
                 <p>
                   In a live flow, a payment partner would issue bank details and
@@ -155,80 +761,286 @@ export default function PolluxPage() {
                 <dl className={styles.details}>
                   <div>
                     <dt>Amount</dt>
-                    <dd>{money(ngn, "NGN")}</dd>
+                    <dd>
+                      {money(
+                        railTransfer.expectedAmount.amount,
+                        railTransfer.expectedAmount.currency,
+                      )}
+                    </dd>
                   </div>
                   <div>
                     <dt>Bank account</dt>
-                    <dd>Demo only · no payable account</dd>
+                    <dd>{railTransfer.fundingInstructions.displayLabel}</dd>
                   </div>
                   <div>
                     <dt>Reference</dt>
-                    <dd>{reference}</dd>
+                    <dd>{railTransfer.paymentReference}</dd>
+                  </div>
+                  <div>
+                    <dt>Rail adapter</dt>
+                    <dd>NigerianBankTransferAdapter</dd>
+                  </div>
+                  <div>
+                    <dt>Rail state</dt>
+                    <dd>{railStateLabels[railTransfer.state]}</dd>
                   </div>
                 </dl>
                 <p className={styles.notice}>
-                  Do not send money. This milestone simulates the bank deposit.
+                  Do not send money. This in-memory adapter has no live bank
+                  connection. The deposit action below is simulated.
                 </p>
-                <button className={styles.primary} onClick={() => setStep(2)}>
+                <button
+                  type="button"
+                  className={styles.primary}
+                  onClick={() =>
+                    updateRail((adapter) => adapter.markPaymentSubmitted())
+                  }
+                >
                   Simulate deposit received →
                 </button>
               </>
             )}
-            {step === 2 && (
+            {screen === "rail_verification" && railTransfer && (
+              <>
+                {railTransfer.state === "payment_submitted" && (
+                  <>
+                    <p>
+                      The simulated payment submission is recorded in memory.
+                      Verification has not started and no bank has confirmed it.
+                    </p>
+                    <dl className={styles.details}>
+                      <div>
+                        <dt>Payment reference</dt>
+                        <dd>{railTransfer.paymentReference}</dd>
+                      </div>
+                      <div>
+                        <dt>Expected amount</dt>
+                        <dd>{money(transferNgn, "NGN")}</dd>
+                      </div>
+                      <div>
+                        <dt>Rail state</dt>
+                        <dd>{railStateLabels[railTransfer.state]}</dd>
+                      </div>
+                    </dl>
+                    <p className={styles.notice}>
+                      M4 operator confirmation is not implemented. This button
+                      only advances the in-memory simulated/manual workflow.
+                    </p>
+                    <button
+                      type="button"
+                      className={styles.primary}
+                      onClick={() =>
+                        updateRail((adapter) => adapter.startVerification())
+                      }
+                    >
+                      Begin simulated verification →
+                    </button>
+                  </>
+                )}
+                {railTransfer.state === "verifying" && (
+                  <>
+                    <p>
+                      Pollux is comparing the simulated submission with the
+                      adapter-owned funding instruction. No bank is connected.
+                    </p>
+                    <dl className={styles.details}>
+                      <div>
+                        <dt>Reference match</dt>
+                        <dd>Matched · simulated</dd>
+                      </div>
+                      <div>
+                        <dt>Amount match</dt>
+                        <dd>{money(transferNgn, "NGN")} · simulated</dd>
+                      </div>
+                      <div>
+                        <dt>Verification mode</dt>
+                        <dd>{railTransfer.metadata.verificationMode}</dd>
+                      </div>
+                      <div>
+                        <dt>Rail state</dt>
+                        <dd>{railStateLabels[railTransfer.state]}</dd>
+                      </div>
+                    </dl>
+                    <p className={styles.notice}>
+                      The actions below simulate a manual verification result
+                      inside the sender demo. A separate operator flow is M4.
+                    </p>
+                    <button
+                      type="button"
+                      className={styles.primary}
+                      onClick={confirmRailVerification}
+                    >
+                      Accept simulated verification →
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.secondary}
+                      onClick={() =>
+                        updateRail((adapter) =>
+                          adapter.failVerification(
+                            "Simulated manual verification rejected the deposit.",
+                          ),
+                        )
+                      }
+                    >
+                      Simulate verification failure
+                    </button>
+                  </>
+                )}
+                {railTransfer.state === "failed" && (
+                  <>
+                    <div className={styles.notice} role="status">
+                      <strong>
+                        Local rail verification failed · simulated
+                      </strong>
+                      <p>{railTransfer.failureReason}</p>
+                    </div>
+                    <p>
+                      Settlement remains unavailable. Start a new demo to create
+                      a fresh in-memory transfer and reference.
+                    </p>
+                  </>
+                )}
+              </>
+            )}
+            {screen === "usdc_settlement" && railTransfer && (
               <>
                 <p>
-                  Pollux matches the incoming deposit to its transfer before
-                  settlement can begin.
+                  The Nigerian rail is verified in the simulated/manual adapter.
+                  Settlement below is a separate, real Pollar payment on Stellar
+                  Testnet. The corridor estimate is {usdc.toFixed(2)} USDC.
                 </p>
                 <dl className={styles.details}>
                   <div>
-                    <dt>Reference match</dt>
-                    <dd>Matched · simulated</dd>
+                    <dt>Nigerian rail</dt>
+                    <dd>{railStateLabels[railTransfer.state]}</dd>
                   </div>
                   <div>
-                    <dt>Amount match</dt>
-                    <dd>{money(ngn, "NGN")} · simulated</dd>
+                    <dt>Stellar settlement</dt>
+                    <dd>
+                      {settlementState === "pending"
+                        ? `${tx.step} · awaiting confirmed success`
+                        : settlementState}
+                    </dd>
                   </div>
                   <div>
-                    <dt>Bank confirmation</dt>
-                    <dd>Mock event · no bank connected</dd>
+                    <dt>Transaction hash</dt>
+                    <dd>{settlementHash || "None"}</dd>
                   </div>
                 </dl>
-                <button className={styles.primary} onClick={() => setStep(3)}>
-                  Accept simulated verification →
-                </button>
-              </>
-            )}
-            {step === 3 && (
-              <>
-                <p>
-                  The intended next step is {usdc.toFixed(2)} USDC settlement
-                  through Pollar on Stellar.
-                </p>
+                <label
+                  className={styles.label}
+                  htmlFor="settlement-destination"
+                >
+                  Recipient Stellar address · Testnet
+                </label>
+                <input
+                  id="settlement-destination"
+                  className={styles.input}
+                  value={settlementDestination}
+                  onChange={(event) =>
+                    setSettlementDestination(event.target.value)
+                  }
+                  placeholder="G…"
+                  spellCheck={false}
+                  disabled={settlementState === "pending"}
+                />
+                <label className={styles.label} htmlFor="settlement-amount">
+                  Settlement amount · USDC
+                </label>
+                <input
+                  id="settlement-amount"
+                  className={styles.input}
+                  inputMode="decimal"
+                  value={settlementAmount}
+                  onChange={(event) => setSettlementAmount(event.target.value)}
+                  aria-describedby="settlement-amount-help"
+                  disabled={settlementState === "pending"}
+                />
+                <small id="settlement-amount-help">
+                  Uses the exact USDC asset and issuer held by the connected
+                  wallet. Up to seven decimal places.
+                </small>
                 <div className={styles.notice}>
-                  <strong>Live settlement is unavailable</strong>
+                  <strong>Real Stellar Testnet transaction</strong>
                   <p>
-                    The last reported trustline attempt required about 0.3000120
-                    more XLM. Refresh wallet readiness to see the current
-                    trustline state. Opening a trustline alone does not fund
-                    USDC or complete settlement.
+                    Local rail verification is simulated and does not imply
+                    settlement. Pollar will build, sign, and submit this payment
+                    only after the separate confirmation below.
                   </p>
                 </div>
-                <p>
-                  This preview can continue with a simulated settlement. No
-                  transaction will be submitted and no transaction hash will be
-                  generated.
-                </p>
-                <button className={styles.primary} onClick={() => setStep(4)}>
-                  Simulate USDC settlement →
-                </button>
+                {settlementError && (
+                  <div className={styles.notice} role="alert">
+                    <strong>Settlement failed</strong>
+                    <p>{settlementError}</p>
+                  </div>
+                )}
+                {settlementState === "pending" && (
+                  <div className={styles.notice} role="status">
+                    <strong>Settlement pending</strong>
+                    <p>
+                      Pollar transaction state: {tx.step}. Bolivia remains
+                      locked until an actual success response is returned.
+                    </p>
+                  </div>
+                )}
+                {!settlementReviewOpen ? (
+                  <button
+                    type="button"
+                    className={styles.primary}
+                    disabled={
+                      settlementState === "pending" ||
+                      !isTestnet ||
+                      !isAuthenticated ||
+                      !enabledUsdcAsset ||
+                      !usdcBalance ||
+                      !settlementDestination.trim() ||
+                      !settlementAmountValid
+                    }
+                    onClick={() => setSettlementReviewOpen(true)}
+                  >
+                    Review real testnet payment →
+                  </button>
+                ) : (
+                  <div
+                    className={styles.notice}
+                    role="group"
+                    aria-label="Confirm settlement"
+                  >
+                    <strong>Confirm real Testnet payment</strong>
+                    <p>
+                      Send {settlementAmount} USDC to {settlementDestination}.
+                      This submits a real Stellar Testnet transaction through
+                      Pollar.
+                    </p>
+                    <button
+                      type="button"
+                      className={styles.primary}
+                      onClick={submitSettlement}
+                    >
+                      Confirm and submit {settlementAmount} USDC
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.secondary}
+                      onClick={() => setSettlementReviewOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </>
             )}
-            {step === 4 && (
+            {screen === "bolivia_handoff" && railTransfer && (
               <>
+                <div className={styles.notice} role="status">
+                  <strong>Settlement succeeded · Stellar Testnet</strong>
+                  <p>Actual transaction hash: {settlementHash}</p>
+                </div>
                 <p>
-                  The payout partner would receive a BOB payout instruction
-                  after confirmed settlement.
+                  Pollar returned a real Stellar Testnet settlement success. The
+                  payout partner handoff below is still a mocked downstream
+                  preview.
                 </p>
                 <dl className={styles.details}>
                   <div>
@@ -237,58 +1049,77 @@ export default function PolluxPage() {
                   </div>
                   <div>
                     <dt>Payout instruction</dt>
-                    <dd>{money(bob, "BOB")}</dd>
+                    <dd>{money(settledBob, "BOB")}</dd>
                   </div>
                   <div>
                     <dt>Partner</dt>
                     <dd>Mock adapter · not connected</dd>
                   </div>
+                  <div>
+                    <dt>Stellar settlement</dt>
+                    <dd>{settlementState} · Stellar Testnet</dd>
+                  </div>
+                  <div>
+                    <dt>Transaction hash</dt>
+                    <dd>{settlementHash}</dd>
+                  </div>
                 </dl>
-                <button className={styles.primary} onClick={() => setStep(5)}>
+                <button
+                  type="button"
+                  className={styles.primary}
+                  onClick={() => setHandoffPreview("complete")}
+                >
                   Simulate payout handoff →
                 </button>
               </>
             )}
-            {step === 5 && (
+            {screen === "complete" && railTransfer && (
               <>
                 <div className={styles.complete}>✓</div>
                 <p>
-                  {money(ngn, "NGN")} → {usdc.toFixed(2)} USDC →{" "}
-                  {money(bob, "BOB")}
+                  {money(transferNgn, "NGN")} local rail · {usdc.toFixed(2)}{" "}
+                  USDC corridor estimate · {submittedSettlementAmount} USDC real
+                  Testnet settlement · {money(settledBob, "BOB")} mock payout
+                  estimate
                 </p>
                 <p>
-                  The simulated instruction reached the mock Bolivia adapter. No
-                  funds were transferred and no real payout was made.
+                  The Nigerian rail verification and Bolivia payout are
+                  simulated. The Pollar/Stellar Testnet settlement succeeded and
+                  its actual transaction hash is shown below. No real Bolivia
+                  payout was made.
                 </p>
                 <dl className={styles.details}>
                   <div>
                     <dt>Transfer reference</dt>
-                    <dd>{reference}</dd>
+                    <dd>{railTransfer.paymentReference}</dd>
+                  </div>
+                  <div>
+                    <dt>Nigerian rail</dt>
+                    <dd>{railStateLabels[railTransfer.state]}</dd>
                   </div>
                   <div>
                     <dt>Stellar transaction</dt>
-                    <dd>None · simulated settlement</dd>
+                    <dd>{settlementHash}</dd>
                   </div>
                 </dl>
               </>
             )}
+            {railError && <p role="alert">{railError}</p>}
           </div>
-          {step > 0 && (
+          {railTransfer && (
             <button
+              type="button"
               className={styles.secondary}
-              onClick={() => {
-                setStep(0);
-                setReference("");
-              }}
+              onClick={resetDemo}
             >
               Start a new demo
             </button>
           )}
         </section>
         <aside className={styles.aside}>
-          <section className={styles.card}>
-            <span className={styles.eyebrow}>LIVE CONNECTION</span>
-            <h2>Pollar wallet</h2>
+          <section className={`${styles.card} ${styles.technicalCard}`}>
+            <span className={styles.eyebrow}>TECHNICAL READINESS</span>
+            <h2>Pollar connection</h2>
             <p>
               {isAuthenticated
                 ? "Authenticated with Pollar"
@@ -310,7 +1141,7 @@ export default function PolluxPage() {
                 {busy ? "Checking…" : "Refresh wallet readiness"}
               </button>
             )}
-            {error && <p role="alert">{error}</p>}
+            {walletError && <p role="alert">{walletError}</p>}
             <Link
               className={styles.link}
               href={withApiKey("/pollar/wallet/assets")}
@@ -319,15 +1150,17 @@ export default function PolluxPage() {
             </Link>
           </section>
           <section className={styles.note}>
-            <span className={styles.eyebrow}>WHAT THIS PREVIEW SHOWS</span>
-            <h3>A visible path for every payment.</h3>
+            <span className={styles.eyebrow}>TRUST BOUNDARIES</span>
+            <h3>Clear about what is real.</h3>
             <p>
-              Bank deposit → rail verification → USDC settlement → local payout.
+              Bank deposit → Pollux rail adapter → Pollar/Stellar settlement →
+              local payout.
             </p>
             <p>
               Rates are illustrative: 1 USDC = ₦1,500 and Bs 6.90. These are not
-              live quotes. Verification, settlement and payout in this
-              walkthrough are simulated.
+              live quotes. Nigerian verification is simulated/manual, Stellar
+              settlement uses a separately confirmed real Testnet payment, and
+              the Bolivia handoff is mocked.
             </p>
           </section>
         </aside>
