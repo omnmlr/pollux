@@ -707,10 +707,21 @@ export default function PolluxPage() {
       <div className={styles.ambientGlow} aria-hidden="true" />
       <nav className={styles.top} aria-label="Pollux navigation">
         <Link className={styles.brand} href={withApiKey("/pollux")}>
-          <span className={styles.brandMark}>P</span>
+          <span className={styles.brandMark} aria-hidden="true">
+            <svg viewBox="0 0 44 36" focusable="false">
+              <path
+                className={styles.brandCurrentPrimary}
+                d="M3 29c9 0 11-11 19-13 8-2 10-9 19-9"
+              />
+              <path
+                className={styles.brandCurrentAccent}
+                d="M41 17c-8 0-11 10-19 10C13 27 12 9 3 9"
+              />
+            </svg>
+          </span>
           <span>
-            <strong>Pollux</strong>
-            <small>Payment intelligence</small>
+            <strong>pollux</strong>
+            <small>payments that understand you</small>
           </span>
         </Link>
         <div className={styles.topActions}>
@@ -743,7 +754,7 @@ export default function PolluxPage() {
       <header className={styles.hero}>
         <div className={styles.heroCopy}>
           <div className={styles.eyebrow}>
-            PAYMENT INTELLIGENCE · PRODUCT PREVIEW
+            PAYMENT INTELLIGENCE · STELLAR TESTNET
           </div>
           <h1>
             Payments that
@@ -751,9 +762,8 @@ export default function PolluxPage() {
             <em>understand you.</em>
           </h1>
           <p>
-            Describe what needs to happen. Pollux is designed to understand the
-            intent, check the payment, show the available route, and coordinate
-            the complexity underneath.
+            Tell Pollux who you need to pay and why. It turns a natural request
+            into a clear, reviewable journey from local rail to settlement.
           </p>
           <div className={styles.heroSignals} aria-label="Pollux product focus">
             <span>Intent-aware</span>
@@ -765,7 +775,7 @@ export default function PolluxPage() {
           <div className={styles.composerTop}>
             <div>
               <span className={styles.assistantDot} aria-hidden="true" />
-              <strong id="composer-title">What would you like to pay?</strong>
+              <strong id="composer-title">Tell Pollux what you need to pay.</strong>
             </div>
             <span className={styles.previewTag}>Intent preview</span>
           </div>
@@ -841,7 +851,7 @@ export default function PolluxPage() {
                 applyIntentPlan();
               }}
             >
-              <strong id="intent-review-title">Review understood intent</strong>
+              <strong id="intent-review-title">Here’s what I understood.</strong>
               <p>Original request: “{intentReview.originalText}”</p>
               <label className={styles.label} htmlFor="intent-amount">
                 Amount
@@ -951,7 +961,7 @@ export default function PolluxPage() {
                   <div className={styles.intelligenceSubpanel}>
                     <div className={styles.intelligenceSubpanelTop}>
                       <strong>
-                        Bridge language · Payment-context translation
+                        Recipient context · Payment translation
                       </strong>
                       <span className={styles.previewTag}>
                         {translationResult.isTranslated
@@ -998,7 +1008,7 @@ export default function PolluxPage() {
                       </div>
                     </dl>
                     <p
-                      style={{ margin: 0, fontSize: "10px", color: "#92899f" }}
+                      style={{ margin: 0, fontSize: "10px", color: "#68736f" }}
                     >
                       {translationResult.explanation}
                     </p>
@@ -1023,7 +1033,7 @@ export default function PolluxPage() {
                       <strong>What to review before paying</strong>
                       <span>{riskResult.reviewAction}</span>
                     </div>
-                    <strong style={{ fontSize: "10px", color: "#c8c0d1" }}>
+                    <strong style={{ fontSize: "10px", color: "#40504b" }}>
                       Evaluation reasons:
                     </strong>
                     <ul className={styles.reasonsList}>
@@ -1032,7 +1042,7 @@ export default function PolluxPage() {
                       ))}
                     </ul>
                     <p
-                      style={{ margin: 0, fontSize: "10px", color: "#92899f" }}
+                      style={{ margin: 0, fontSize: "10px", color: "#68736f" }}
                     >
                       Pollux risk analysis runs locally. It never accuses
                       recipients, claims fraud, or invents fake confidence
@@ -1689,9 +1699,15 @@ export default function PolluxPage() {
             )}
             {screen === "bolivia_handoff" && railTransfer && (
               <>
-                <div className={styles.notice} role="status">
+                <div
+                  className={`${styles.notice} ${styles.successProof}`}
+                  role="status"
+                >
                   <strong>Settlement succeeded · Stellar Testnet</strong>
-                  <p>Actual transaction hash: {settlementHash}</p>
+                  <p>
+                    Actual transaction hash:{" "}
+                    <code className={styles.proofHash}>{settlementHash}</code>
+                  </p>
                 </div>
                 <p>
                   Pollar returned a real Stellar Testnet settlement success. The
@@ -1717,7 +1733,7 @@ export default function PolluxPage() {
                   </div>
                   <div>
                     <dt>Transaction hash</dt>
-                    <dd>{settlementHash}</dd>
+                    <dd className={styles.proofHash}>{settlementHash}</dd>
                   </div>
                 </dl>
                 <button
@@ -1755,7 +1771,7 @@ export default function PolluxPage() {
                   </div>
                   <div>
                     <dt>Stellar transaction</dt>
-                    <dd>{settlementHash}</dd>
+                    <dd className={styles.proofHash}>{settlementHash}</dd>
                   </div>
                 </dl>
               </>

@@ -44,22 +44,21 @@ export function X402Intelligence({ disabled }: { disabled: boolean }) {
 
   return (
     <div
-      className={styles.intelligenceSubpanel}
+      className={`${styles.intelligenceSubpanel} ${styles.x402Panel}`}
       aria-label="Optional paid intelligence"
     >
       <div className={styles.intelligenceSubpanelTop}>
-        <strong>Additional settlement context · x402</strong>
+        <strong>Optional market context · x402</strong>
         <span className={styles.previewTag}>Testnet · 0.05 USDC</span>
       </div>
       <p className={styles.notice}>
-        Optionally pay Nirium 0.05 Testnet USDC for current network-fee context.
-        This is a separate intelligence payment. Your cross-border transfer
-        still requires its own review and confirmation. No payment request text
-        is sent.
+        Pollux can make a separate 0.05 Testnet USDC payment to unlock current
+        Stellar market and network context. It does not verify the supplier,
+        price NGN, or start your transfer. No payment request text is sent.
       </p>
       <button
         type="button"
-        className={styles.continueRailAction}
+        className={`${styles.continueRailAction} ${styles.x402Action}`}
         disabled={
           disabled ||
           pending ||
